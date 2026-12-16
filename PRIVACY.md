@@ -16,11 +16,15 @@ service as described below. P2 does not collect analytics or telemetry.
 - Enabled website origins, temporary website opt-in requests, first-use guide
   progress, and the one-time upgrade-guide display record are stored only in
   `chrome.storage.local`, not Chrome Sync.
-- An optional Nazurin API host and Telegram Bot Token are stored only with
-  `chrome.storage.local`. They are not placed in Chrome Sync or sent to the
-  developer.
+- An optional Nazurin API host, Telegram Bot Token, and up to the latest 100 Nazurin
+  submission history entries (canonical artwork URLs, optional locally read title/artist
+  labels, timestamps, and delivery status) plus active queue progress are stored
+  only with `chrome.storage.local`. They are not placed in Chrome Sync, never sent
+  to Nazurin (which still receives only the canonical URL), and are never sent to the
+  developer; submission history can be cleared anytime from Settings.
 - On enabled `www.pixiv.net` pages, P2 processes the current artwork identifier and requests
-  artwork metadata and image resources only after the user hovers an artwork
+  artwork metadata and image resources (including Pixiv Ugoira animation metadata and frame
+  archives from `i.pximg.net` when previewing animated works) only after the user hovers an artwork
   long enough to open a preview. These requests go to Pixiv. The browser may
   include the user's existing Pixiv session, but P2 does not read or store the
   user's Pixiv cookies or login credentials.
