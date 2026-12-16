@@ -8,12 +8,13 @@ const vm = require("node:vm");
 const read = (file) => fs.readFileSync(path.join(__dirname, "..", file), "utf8");
 
 function harness({ shortcut = "KeyD", response = { ok: true, status: "accepted" } } = {}) {
-  const events = {}, windowEvents = {}, calls = [], timers = [];
-  let storageChanged, hovered = null, focused = null;
+  const events = {}, windowEvents = {}, calls = [];
+  let storageChanged, hovered = null, focused = null, seq = 0;
+  const activeUrls = new Set();
   const notices = [];
   const context = vm.createContext({
     URL, Date, Math, location: { href: "https://www.pixivision.net/zh/a/11692" },
-    setTimeout(callback, ms) { timers.push({ callback, ms }); return timers.length; },
+    setTimeout() { return 1; },
     clearTimeout() {},
     document: {
       addEventListener(name, callback) { events[name] = callback; },
@@ -26,10 +27,22 @@ function harness({ shortcut = "KeyD", response = { ok: true, status: "accepted" 
     chrome: {
       runtime: { async sendMessage(message) {
         calls.push(JSON.parse(JSON.stringify(message)));
-        return typeof response === "function" ? response(message) : response;
+        if (typeof response === "function") return response(message);
+        if (!response.ok) return response;
+        const enqueued = [];
+        const duplicates = [];
+        for (const item of message.items || []) {
+          if (activeUrls.has(item.url)) duplicates.push(item.url);
+          else {
+            activeUrls.add(item.url);
+            enqueued.push(`id-${++seq}`);
+          }
+        }
+        return { ok: true, enqueued, duplicates };
       } },
       storage: {
         sync: { async get() { return { nazurinShortcutCode: shortcut }; } },
+        local: { async get() { return {}; } },
         onChanged: { addListener(callback) { storageChanged = callback; } }
       }
     },
@@ -66,21 +79,32 @@ function harness({ shortcut = "KeyD", response = { ok: true, status: "accepted" 
     hide() { windowEvents.pagehide(); },
     show() { windowEvents.pageshow(); },
     async flush() { for (let i = 0; i < 10; i++) await Promise.resolve(); },
-    async gap() { timers.findLast((timer) => timer.ms === 1000)?.callback(); await this.flush(); }
+    deliverHistory(items) {
+      for (const item of items) {
+        if (item.status === "accepted" || item.status === "failed") activeUrls.delete(item.url);
+      }
+      storageChanged({ p2NazurinHistory: { newValue: items } }, "local");
+    },
+    deliverProgress(progress) {
+      storageChanged({ p2NazurinProgress: { newValue: progress } }, "local");
+    }
   };
 }
 
 
-test("artwork images, titles, and information resolve only the Pixiv artwork ID", async () => {
+test("artwork images, titles, and information enqueue canonical Pixiv URLs", async () => {
   for (const direct of [true, false]) {
     const h = harness();
     h.hover(h.artwork("https://www.pixiv.net/artworks/142138569?utm_source=pixivision#image", { direct }));
     assert.equal(h.key().prevented, true);
     await h.flush();
     assert.equal(h.calls.length, 1);
-    assert.equal(h.calls[0].type, "pfp-nazurin-submit");
-    assert.equal(h.calls[0].illustId, "142138569");
-    assert.equal(h.calls[0].url, undefined);
+    assert.equal(h.calls[0].type, "p2-nazurin-enqueue");
+    assert.deepEqual(h.calls[0].items, [{ url: "https://www.pixiv.net/artworks/142138569", title: "", artist: "" }]);
+    assert.equal(h.notices.at(-1).textContent, "nazurinQueued");
+    h.deliverProgress({ active: true, total: 1, completed: 0, remaining: 1, accepted: 0, failed: 0 });
+    assert.equal(h.notices.at(-1).dataset.tone, "progress");
+    h.deliverHistory([{ id: "id-1", url: "https://www.pixiv.net/artworks/142138569", status: "accepted" }]);
     assert.equal(h.notices.at(-1).textContent, "submissionSuccess");
   }
 });
@@ -107,7 +131,7 @@ test("resolves the artwork at keypress time after scrolling, without stale hover
   h.hover(h.artwork("https://www.pixiv.net/artworks/1"));
   h.setTarget(h.artwork("https://www.pixiv.net/artworks/2"));
   h.key(); await h.flush();
-  assert.equal(h.calls[0].illustId, "2");
+  assert.equal(h.calls[0].items[0].url, "https://www.pixiv.net/artworks/2");
   h.setTarget(null);
   assert.equal(h.key().prevented, undefined);
 });
@@ -145,26 +169,23 @@ test("uses the shared configured shortcut and applies live shortcut changes", as
   assert.equal(h.key({ code: "Digit7" }).prevented, true);
 });
 
-test("deduplicates pending artwork IDs and serializes different artworks with a gap", async () => {
-  let resolveFirst;
-  const h = harness({ response: () => h.calls.length === 1
-    ? new Promise((resolve) => { resolveFirst = resolve; })
-    : { ok: true, status: "accepted" } });
+test("deduplicates pending artwork URLs and reports background completion", async () => {
+  const h = harness();
   h.hover(h.artwork("https://www.pixiv.net/artworks/1?utm_source=a"));
-  h.key();
+  h.key(); await h.flush();
   h.hover(h.artwork("https://www.pixiv.net/artworks/1?utm_source=b", { direct: false }));
-  h.key();
-  assert.equal(h.calls.length, 1);
+  h.key(); await h.flush();
+  assert.equal(h.calls.length, 2);
   assert.equal(h.notices.at(-1).textContent, "alreadyQueued");
   h.hover(h.artwork("https://www.pixiv.net/artworks/2"));
-  h.key();
-  assert.equal(h.calls.length, 1);
-  resolveFirst({ ok: true, status: "accepted" });
-  await h.flush();
-  assert.equal(h.calls.length, 1);
-  await h.gap();
-  assert.equal(h.calls.length, 2);
-  assert.equal(h.calls[1].illustId, "2");
+  h.key(); await h.flush();
+  assert.equal(h.calls.length, 3);
+  assert.equal(h.calls[2].items[0].url, "https://www.pixiv.net/artworks/2");
+  h.deliverHistory([
+    { id: "id-1", url: "https://www.pixiv.net/artworks/1", status: "accepted" },
+    { id: "id-2", url: "https://www.pixiv.net/artworks/2", status: "accepted" }
+  ]);
+  assert.equal(h.notices.at(-1).textContent, "submissionSuccess");
 });
 
 test("reports failures and allows retry", async () => {
@@ -173,7 +194,7 @@ test("reports failures and allows retry", async () => {
     h.hover(h.artwork("https://www.pixiv.net/artworks/1"));
     h.key(); await h.flush();
     assert.equal(h.notices.at(-1).dataset.tone, "error");
-    h.key(); await h.gap();
+    h.key(); await h.flush();
     assert.equal(h.calls.length, 2);
   }
 });

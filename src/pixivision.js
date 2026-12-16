@@ -13,22 +13,28 @@
     }
   }
 
-  function hoveredArtworkId(pointer) {
+  function cleanText(value) {
+    return typeof value === "string" ? value.replace(/\s+/g, " ").trim() : "";
+  }
+
+  function hoveredArtworkTarget(pointer) {
     if (!pointer) return null;
     // Resolve again on keypress, including after scrolling under a still pointer.
     const target = document.elementFromPoint(pointer.x, pointer.y);
     const link = target?.closest("a[href]");
     const directId = link && artworkIdFromLink(link);
-    if (directId) return directId;
     const work = target?.closest(".am__work");
-    if (!work) return null;
-    return [...work.querySelectorAll('a[href*="/artworks/"]')]
-      .map(artworkIdFromLink).find(Boolean) || null;
+    const id = directId || (work && [...work.querySelectorAll('a[href*="/artworks/"]')].map(artworkIdFromLink).find(Boolean)) || null;
+    if (!id) return null;
+    const title = cleanText(work?.querySelector?.(".am__work__title")?.textContent);
+    const artist = cleanText(work?.querySelector?.(".am__work__user-name")?.textContent);
+    return { id, url: `https://www.pixiv.net/artworks/${id}`, title, artist };
   }
 
   globalThis.P2LinkSubmit({
-    resolveTarget: hoveredArtworkId,
-    createMessage: (illustId) => ({ type: "pfp-nazurin-submit", illustId }),
+    resolveTarget: hoveredArtworkTarget,
+    toUrl: (target) => target.url,
+    toItem: (target) => ({ url: target.url, title: target.title, artist: target.artist }),
     duplicateKey: "alreadyQueued"
   });
 })();

@@ -8,12 +8,13 @@ const vm = require("node:vm");
 const read = (file) => fs.readFileSync(path.join(__dirname, "..", file), "utf8");
 
 function harness({ shortcut = "KeyD", response = { ok: true, status: "accepted" } } = {}) {
-  const events = {}, windowEvents = {}, calls = [], timers = [];
-  let storageChanged, hovered = null, focused = null;
+  const events = {}, windowEvents = {}, calls = [];
+  let storageChanged, hovered = null, focused = null, seq = 0;
+  const activeUrls = new Set();
   const notices = [];
   const context = vm.createContext({
     URL, Date, Math, location: { href: "https://x.com/home" },
-    setTimeout(callback, ms) { timers.push({ callback, ms }); return timers.length; },
+    setTimeout() { return 1; },
     clearTimeout() {},
     document: {
       addEventListener(name, callback) { events[name] = callback; },
@@ -26,10 +27,22 @@ function harness({ shortcut = "KeyD", response = { ok: true, status: "accepted" 
     chrome: {
       runtime: { async sendMessage(message) {
         calls.push(JSON.parse(JSON.stringify(message)));
-        return typeof response === "function" ? response(message) : response;
+        if (typeof response === "function") return response(message);
+        if (!response.ok) return response;
+        const enqueued = [];
+        const duplicates = [];
+        for (const item of message.items || []) {
+          if (activeUrls.has(item.url)) duplicates.push(item.url);
+          else {
+            activeUrls.add(item.url);
+            enqueued.push(`id-${++seq}`);
+          }
+        }
+        return { ok: true, enqueued, duplicates };
       } },
       storage: {
         sync: { async get() { return { nazurinShortcutCode: shortcut }; } },
+        local: { async get() { return {}; } },
         onChanged: { addListener(callback) { storageChanged = callback; } }
       }
     },
@@ -68,7 +81,15 @@ function harness({ shortcut = "KeyD", response = { ok: true, status: "accepted" 
     leave() { events.pointerout({ relatedTarget: null }); },
     blur() { windowEvents.blur(); },
     async flush() { for (let i = 0; i < 10; i++) await Promise.resolve(); },
-    async gap() { timers.findLast((timer) => timer.ms === 1000)?.callback(); await this.flush(); }
+    deliverHistory(items) {
+      for (const item of items) {
+        if (item.status === "accepted" || item.status === "failed") activeUrls.delete(item.url);
+      }
+      storageChanged({ p2NazurinHistory: { newValue: items } }, "local");
+    },
+    deliverProgress(progress) {
+      storageChanged({ p2NazurinProgress: { newValue: progress } }, "local");
+    }
   };
 }
 
@@ -86,8 +107,12 @@ test("hovering any area of a tweet submits the outer timestamp URL without fetch
   assert.equal(event.prevented, true);
   assert.equal(event.stopped, true);
   assert.equal(h.calls.length, 1);
-  assert.equal(h.calls[0].tweetUrl, "https://twitter.com/artist/status/444");
-  assert.equal(h.calls[0].type, "pfp-nazurin-twitter-submit");
+  assert.equal(h.calls[0].type, "p2-nazurin-enqueue");
+  assert.deepEqual(h.calls[0].items, [{ url: "https://twitter.com/artist/status/444", title: "", artist: "@artist" }]);
+  assert.equal(h.notices.at(-1).textContent, "nazurinQueued");
+  h.deliverProgress({ active: true, total: 1, completed: 0, remaining: 1, accepted: 0, failed: 0 });
+  assert.equal(h.notices.at(-1).dataset.tone, "progress");
+  h.deliverHistory([{ id: "id-1", url: "https://twitter.com/artist/status/444", status: "accepted" }]);
   assert.equal(h.notices.at(-1).textContent, "submissionSuccess");
 });
 
@@ -97,7 +122,7 @@ test("shortcut resolves the tweet currently under the pointer, without stale hov
   h.setTarget(h.article([{ href: "https://x.com/b/status/2", time: true }]));
   h.key();
   await h.flush();
-  assert.equal(h.calls[0].tweetUrl, "https://twitter.com/b/status/2");
+  assert.equal(h.calls[0].items[0].url, "https://twitter.com/b/status/2");
   h.setTarget(null);
   assert.equal(h.key().prevented, undefined);
 });
@@ -113,7 +138,7 @@ test("photo viewer submits the URL's tweet from images, empty space, or hovered 
       assert.equal(h.key().prevented, true, `${host}: ${area}`);
       await h.flush();
       assert.equal(h.calls.length, 1);
-      assert.equal(h.calls[0].tweetUrl, "https://twitter.com/artist/status/444");
+      assert.equal(h.calls[0].items[0].url, "https://twitter.com/artist/status/444");
     }
   }
 });
@@ -123,13 +148,15 @@ test("tweet details and photo viewer follow SPA URL changes, returning to hover 
   h.hover(h.article([{ href: "https://x.com/replier/status/555", time: true }]));
   h.navigate("https://x.com/artist/status/444/photo/1");
   h.key(); await h.flush();
+  h.deliverHistory([{ id: "id-1", url: "https://twitter.com/artist/status/444", status: "accepted" }]);
   h.navigate("https://x.com/artist/status/444/photo/3");
-  h.key(); await h.gap();
+  h.key(); await h.flush();
+  h.deliverHistory([{ id: "id-2", url: "https://twitter.com/artist/status/444", status: "accepted" }]);
   h.navigate("https://x.com/another/status/666/photo/1");
-  h.key(); await h.gap();
+  h.key(); await h.flush();
   h.navigate("https://x.com/artist/status/444");
-  h.key(); await h.gap();
-  assert.deepEqual(h.calls.map((call) => call.tweetUrl), [
+  h.key(); await h.flush();
+  assert.deepEqual(h.calls.map((call) => call.items[0].url), [
     "https://twitter.com/artist/status/444", "https://twitter.com/artist/status/444",
     "https://twitter.com/another/status/666", "https://twitter.com/artist/status/444"
   ]);
@@ -180,24 +207,22 @@ test("loads and updates the shared configurable Nazurin shortcut", async () => {
   assert.equal(h.key({ code: "Digit7" }).prevented, true);
 });
 
-test("deduplicates pending tweets and serializes rapid submissions with a gap", async () => {
-  let resolveFirst;
-  const h = harness({ response: () => h.calls.length === 1
-    ? new Promise((resolve) => { resolveFirst = resolve; })
-    : { ok: true, status: "accepted" } });
+test("deduplicates pending tweets via background enqueue and handles completion notifications", async () => {
+  const h = harness();
   h.hover(h.article([{ href: "https://x.com/a/status/1", time: true }]));
-  h.key(); h.key();
-  assert.equal(h.calls.length, 1);
+  h.key(); await h.flush();
+  h.key(); await h.flush();
+  assert.equal(h.calls.length, 2);
   assert.equal(h.notices.at(-1).textContent, "tweetAlreadyQueued");
   h.hover(h.article([{ href: "https://x.com/b/status/2", time: true }]));
-  h.key();
-  assert.equal(h.calls.length, 1);
-  resolveFirst({ ok: true, status: "accepted" });
-  await h.flush();
-  assert.equal(h.calls.length, 1);
-  await h.gap();
-  assert.equal(h.calls.length, 2);
-  assert.equal(h.calls[1].tweetUrl, "https://twitter.com/b/status/2");
+  h.key(); await h.flush();
+  assert.equal(h.calls.length, 3);
+  assert.equal(h.calls[2].items[0].url, "https://twitter.com/b/status/2");
+  h.deliverHistory([
+    { id: "id-1", url: "https://twitter.com/a/status/1", status: "accepted" },
+    { id: "id-2", url: "https://twitter.com/b/status/2", status: "accepted" }
+  ]);
+  assert.equal(h.notices.at(-1).textContent, "submissionSuccess");
 });
 
 test("reports configuration errors and allows retry after configuring the service", async () => {

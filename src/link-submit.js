@@ -4,7 +4,7 @@
   const settings = globalThis.PixivPreviewSettings;
   const { t } = globalThis.P2I18n;
   globalThis.P2LinkSubmit = ({
-    resolveTarget, createMessage, duplicateKey
+    resolveTarget, toUrl, toItem, duplicateKey
   }) => {
     const session = globalThis.P2SiteSession;
     if (session && !session.claim("link-submit")) return;
@@ -13,21 +13,21 @@
     let shortcutCode = settings.DEFAULT_NAZURIN_SHORTCUT_CODE;
     let pointer = null;
     let active = true;
-    let processing = false;
-    let revision = 0;
     let runtimeValid = true;
     let toast = null;
     let toastTimer = 0;
-    const queue = [];
-    const pending = new Set();
+    let activeProgress = null;
+    let wasProgressActive = false;
+    let suppressProgressSummary = false;
+    const trackedIds = new Set();
 
     function deactivate() {
       active = false;
-      revision += 1;
-      processing = false;
       pointer = null;
-      queue.length = 0;
-      pending.clear();
+      trackedIds.clear();
+      activeProgress = null;
+      wasProgressActive = false;
+      suppressProgressSummary = false;
       clearTimeout(toastTimer);
       toast?.remove();
       toast = null;
@@ -35,8 +35,15 @@
 
     session?.onStop(() => { runtimeValid = false; deactivate(); });
 
-    function showToast(message, tone = "neutral") {
+    function showToast(message, tone = "neutral", { persistent = false } = {}) {
+      if (persistent && toast?.dataset?.tone === "progress" && toast.isConnected) {
+        clearTimeout(toastTimer);
+        toastTimer = 0;
+        toast.textContent = message;
+        return;
+      }
       clearTimeout(toastTimer);
+      toastTimer = 0;
       toast?.remove();
       toast = document.createElement("div");
       toast.className = "p2-link-submit-toast";
@@ -45,7 +52,22 @@
       toast.setAttribute("role", "status");
       toast.setAttribute("aria-live", "polite");
       document.documentElement.append(toast);
-      toastTimer = setTimeout(() => { toast?.remove(); toast = null; }, 3600);
+      if (!persistent) {
+        toastTimer = setTimeout(() => {
+          toast?.remove();
+          toast = null;
+          if (active && activeProgress?.active && activeProgress.remaining > 0) {
+            syncProgress(activeProgress);
+          }
+        }, 3600);
+      }
+    }
+
+    function removeToast() {
+      clearTimeout(toastTimer);
+      toastTimer = 0;
+      toast?.remove();
+      toast = null;
     }
 
     async function send(message) {
@@ -63,42 +85,101 @@
         "network-error": "nazurinNetworkError", "http-error": "nazurinHttpError",
         "api-error": "apiError", "invalid-response": "nazurinInvalidResponse",
         "background-unavailable": "backgroundUnavailable",
-        "unsupported-url": "nazurinUnsupportedUrl"
+        "unsupported-url": "nazurinUnsupportedUrl",
+        "interrupted": "nazurinInterrupted"
       };
       return response?.message || t(keys[response?.status] || "nazurinSubmitFailed");
     }
 
-    async function processQueue() {
-      const currentRevision = revision;
-      processing = true;
-      while (active && currentRevision === revision && queue.length) {
-        const { target, key } = queue.shift();
-        showToast(t("nazurinSending"));
-        const response = await send({
-          ...createMessage(target),
-          requestId: `link-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`
-        });
-        // An old page/BFCache generation must not mutate a restored page's queue.
-        if (!active || currentRevision !== revision) break;
-        if (response?.status === "background-unavailable") {
-          // Updating/unloading the extension invalidates this tab's runtime.
-          runtimeValid = false;
-          deactivate();
-          showToast(t("backgroundUnavailable"), "error");
+    function reconcileTrackedHistory(history) {
+      if (!Array.isArray(history) || trackedIds.size === 0) return;
+      for (const entry of history) {
+        if (!entry || !trackedIds.has(entry.id)) continue;
+        if (entry.status === "accepted") {
+          trackedIds.delete(entry.id);
+          suppressProgressSummary = true;
+          showToast(t("submissionSuccess"), "success");
+        } else if (entry.status === "failed") {
+          trackedIds.delete(entry.id);
+          suppressProgressSummary = true;
+          showToast(failureMessage({ status: entry.errorStatus, message: entry.errorMessage }), "error");
+        }
+      }
+    }
+
+    function syncProgress(progress) {
+      activeProgress = progress && typeof progress === "object" ? progress : null;
+      if (progress?.active && progress.remaining > 0) {
+        wasProgressActive = true;
+        suppressProgressSummary = false;
+        const total = Math.max(progress.total || 0, (progress.completed || 0) + progress.remaining);
+        const current = Math.min(total, (progress.completed || 0) + 1);
+        showToast(t("nazurinProgress", { current, total }), "progress", { persistent: true });
+        return;
+      }
+      if (wasProgressActive && progress && !progress.active && progress.total > 0) {
+        wasProgressActive = false;
+        if (suppressProgressSummary) {
+          suppressProgressSummary = false;
           return;
         }
-        pending.delete(key);
-        showToast(response?.ok ? t("submissionSuccess") : failureMessage(response),
-          response?.ok ? "success" : "error");
-        if (["not-configured", "not-verified", "permission-missing", "background-unavailable"].includes(response?.status)) {
-          queue.length = 0;
-          pending.clear();
-          break;
+        const accepted = progress.accepted || 0;
+        const failed = progress.failed || 0;
+        if (accepted + failed > 0) {
+          if (accepted === 1 && !failed) {
+            showToast(t("submissionSuccess"), "success");
+          } else if (!accepted && failed === 1 && progress.lastErrorStatus) {
+            showToast(failureMessage({ status: progress.lastErrorStatus, message: progress.lastErrorMessage }), "error");
+          } else {
+            showToast(t("queueSummary", { accepted, failed, skipped: 0 }), failed ? "error" : "success");
+          }
+          return;
         }
-        // Keep rapid submissions serialized and give the service time between requests.
-        await new Promise((resolve) => setTimeout(resolve, 1000));
+      } else if (!progress?.active) {
+        wasProgressActive = false;
       }
-      if (currentRevision === revision) processing = false;
+      if (!progress?.active && toast?.dataset?.tone === "progress") {
+        removeToast();
+      }
+    }
+
+    async function submitTarget(item) {
+      const response = await send({ type: "p2-nazurin-enqueue", items: [item] });
+      if (!active) return;
+      if (response?.status === "background-unavailable") {
+        runtimeValid = false;
+        deactivate();
+        showToast(t("backgroundUnavailable"), "error");
+        return;
+      }
+      if (!response?.ok) {
+        showToast(failureMessage(response), "error");
+        return;
+      }
+      const enqueued = Array.isArray(response.enqueued) ? response.enqueued : [];
+      const duplicates = Array.isArray(response.duplicates) ? response.duplicates : [];
+      if (enqueued.length === 0) {
+        if (duplicates.length > 0) showToast(t(duplicateKey));
+        return;
+      }
+      for (const id of enqueued) trackedIds.add(id);
+      if (!activeProgress?.active && toast?.dataset?.tone !== "progress") {
+        showToast(t("nazurinQueued"));
+      }
+      if (chrome.storage?.local?.get) {
+        try {
+          const stored = await chrome.storage.local.get([
+            settings.NAZURIN_HISTORY_STORAGE_KEY,
+            settings.NAZURIN_PROGRESS_STORAGE_KEY
+          ]);
+          if (active) {
+            reconcileTrackedHistory(stored?.[settings.NAZURIN_HISTORY_STORAGE_KEY]);
+            if (stored?.[settings.NAZURIN_PROGRESS_STORAGE_KEY]) {
+              syncProgress(stored[settings.NAZURIN_PROGRESS_STORAGE_KEY]);
+            }
+          }
+        } catch { /* Storage changes listener will still deliver updates. */ }
+      }
     }
 
     listen(document, "pointermove", (event) => {
@@ -112,7 +193,15 @@
     }, true);
     listen(window, "blur", () => { pointer = null; });
     listen(window, "pagehide", deactivate);
-    listen(window, "pageshow", () => { active = runtimeValid; });
+    listen(window, "pageshow", async () => {
+      active = runtimeValid;
+      if (active && chrome.storage?.local?.get) {
+        try {
+          const stored = await chrome.storage.local.get(settings.NAZURIN_PROGRESS_STORAGE_KEY);
+          if (active) syncProgress(stored?.[settings.NAZURIN_PROGRESS_STORAGE_KEY]);
+        } catch { /* ignore */ }
+      }
+    });
 
     listen(document, "keydown", (event) => {
       if (!active || event.defaultPrevented || event.code !== shortcutCode || event.repeat ||
@@ -121,18 +210,13 @@
         element?.closest('input, textarea, select, [contenteditable]:not([contenteditable="false"]), [role="textbox"]'))) return;
       const target = resolveTarget(pointer);
       if (!target) return;
-      const key = target;
-      if (!key) return;
+      const item = typeof toItem === "function"
+        ? toItem(target)
+        : { url: typeof toUrl === "function" ? toUrl(target) : target };
+      if (!item?.url) return;
       event.preventDefault();
       event.stopImmediatePropagation();
-      if (pending.has(key)) {
-        showToast(t(duplicateKey));
-        return;
-      }
-      pending.add(key);
-      queue.push({ target, key });
-      showToast(t("nazurinQueued"));
-      if (!processing) void processQueue();
+      void submitTarget(item);
     }, true);
 
     // Read only the shortcut here. Host and Token remain in the background script.
@@ -144,11 +228,24 @@
       if (shortcutRevision === initialRevision) shortcutCode = settings.normalizeShortcutCode(
         stored[settings.NAZURIN_SHORTCUT_STORAGE_KEY], settings.DEFAULT_NAZURIN_SHORTCUT_CODE);
     }).catch(() => {});
+    if (chrome.storage?.local?.get) {
+      chrome.storage.local.get(settings.NAZURIN_PROGRESS_STORAGE_KEY).then((stored) => {
+        if (active) syncProgress(stored?.[settings.NAZURIN_PROGRESS_STORAGE_KEY]);
+      }).catch(() => {});
+    }
     const onStorageChanged = (changes, area) => {
       if (area === "sync" && changes[settings.NAZURIN_SHORTCUT_STORAGE_KEY]) {
         shortcutRevision += 1;
         shortcutCode = settings.normalizeShortcutCode(
           changes[settings.NAZURIN_SHORTCUT_STORAGE_KEY].newValue, settings.DEFAULT_NAZURIN_SHORTCUT_CODE);
+      }
+      if (area === "local" && active) {
+        if (changes[settings.NAZURIN_HISTORY_STORAGE_KEY]) {
+          reconcileTrackedHistory(changes[settings.NAZURIN_HISTORY_STORAGE_KEY].newValue);
+        }
+        if (changes[settings.NAZURIN_PROGRESS_STORAGE_KEY]) {
+          syncProgress(changes[settings.NAZURIN_PROGRESS_STORAGE_KEY].newValue);
+        }
       }
     };
     if (session) session.storageListener(onStorageChanged);
