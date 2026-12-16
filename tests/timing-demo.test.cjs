@@ -12,9 +12,10 @@ function harness(mode = "0") {
     emit(name) { for (const fn of this.events[name] || []) fn(); }
   }
   const ids = ["timing-demo", "timing-demo-target", "timing-demo-hint", "delay-number", "delay-range",
-    "residue-number", "residue-range", "sticky-shortcut", "auto-arrange", "reset-button"];
+    "residue-number", "residue-range", "max-width-number", "max-width-range", "sticky-shortcut", "auto-arrange", "reset-button"];
   const elements = Object.fromEntries(ids.map((id) => [id, new Element()]));
   elements["delay-number"].value = "150"; elements["residue-number"].value = "350";
+  elements["max-width-number"].value = "960";
   elements["sticky-shortcut"].textContent = "Q";
   const body = new Element(); body.dataset.setupMode = mode;
   const document = new Element(); document.body = body;
@@ -47,6 +48,7 @@ test("logo demo uses the shared preview core with local images, hidden tools and
   assert.equal(h.adapter.safeImageUrl(metadata.pages[0].regular), metadata.pages[0].regular);
   assert.equal(h.adapter.safeImageUrl("https://evil.example/image.png"), null);
   assert.equal(h.adapter.readSettings().hoverDelayMs, "150");
+  assert.equal(h.adapter.readSettings().maxPreviewWidthPx, "960");
   h.elements["delay-number"].value = "250";
   assert.equal(h.adapter.readSettings().hoverDelayMs, "250");
 });
