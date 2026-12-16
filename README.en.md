@@ -13,7 +13,8 @@
 When browsing your Pixiv following feed, search results, rankings, bookmarks, and artist profiles, simply hover over any thumbnail to inspect the artwork without repeatedly opening new tabs.
 
 - **See the full artwork:** Landscape, portrait, and long illustrations are displayed in their original aspect ratio without cropping.
-- **Flip through multi-page works:** Browse every page of a multi-image artwork right inside the floating preview.
+- **Flip through multi-page works:** Browse every page of a multi-image artwork right inside the floating preview, with adjacent pages preloaded and image resolution shown in the bottom bar.
+- **Animated Pixiv Ugoira:** Plays Pixiv Ugoira animations directly inside the preview window with a pause/play toggle.
 - **Pin and compare multiple works:** Pin any preview to keep it on screen while you continue hovering and opening other artworks.
 - **Move and resize freely:** Drag windows anywhere, resize proportionally with the scroll wheel or window edges, or auto-arrange pinned windows beside the page content.
 - **Optional Nazurin integration:** Connect your self-hosted Nazurin service to submit individual artworks or batch-submit all pinned previews at once.
@@ -53,8 +54,8 @@ When first installed, the settings page offers a three-step **Setup guide** with
 
 1. **Hover to preview:** Rest your pointer on an artwork thumbnail (for 0.5 seconds by default) to open a floating preview.
 2. **Pin a preview:** Press `S` or click the preview window to keep it open on screen, then hover over other thumbnails to view multiple artworks side by side.
-3. **Move, resize, and flip pages:** Drag the image or an empty area of the bottom bar to move the window. Scroll inside a pinned window or drag its edges to resize proportionally. Use the bottom-bar arrows or `←` / `→` keys to flip through multi-page works.
-4. **Hide or close:** Click `×` in the bottom bar (or double-click a pinned window) to close it, or press `Esc` to hide all previews on the current page.
+3. **Move, resize, and flip pages:** Drag the image or an empty area of the bottom bar to move the window. Scroll inside a pinned window or drag its edges to resize proportionally. Use the bottom-bar arrows, `←` / `→`, or `Q` / `E` keys to flip through multi-page works.
+4. **Hide or close:** Click `×` in the bottom bar (or double-click a pinned window) to close it. Press `Esc` to close the topmost unpinned preview, or hide all previews on the current page when a pinned preview is on top.
 
 Once pinned, the bottom bar also provides buttons to **Bookmark artwork** (on Pixiv) and **Open artwork in a new tab**.
 
@@ -70,9 +71,9 @@ All letter/number shortcuts below can be customized in settings (and are automat
 | Click preview / bottom-bar **Pin** button | Clicking the preview pins it and brings it to the front; the **Pin** button toggles its pinned state |
 | Drag image or bottom bar | Move the preview window (dragging an unpinned preview automatically pins it) |
 | Scroll wheel / drag window edges | Scroll inside a pinned window or drag its edges to resize proportionally |
-| `←` / `→` or bottom-bar page buttons | Flip to the previous or next image in a multi-page artwork |
+| `←` / `→`, `Q` / `E`, or bottom-bar page buttons | Flip to the previous or next image in a multi-page artwork |
 | Double-click pinned window / click `×` | Close that preview window |
-| `Esc` | Hide all preview windows in the current tab; press `Esc` again within 10 seconds to restore them (as long as no new preview was opened) |
+| `Esc` | Close the topmost unpinned preview; otherwise hide all preview windows in the current tab (press `Esc` again within 10 seconds to restore them as long as no new preview was opened) |
 | `D` / `Shift+D` | Submit the current artwork / batch-submit all pinned artworks to Nazurin (requires Nazurin configuration) |
 
 ### Customize settings
@@ -83,11 +84,13 @@ Click the P2 icon in the Chrome toolbar to open the settings popup, or click the
 | --- | --- |
 | **Hover delay** | How long to hover over a thumbnail before opening the preview (`500 ms` by default). Increase it to reduce accidental triggers |
 | **Preview linger time** | How long an unpinned preview stays open after your pointer leaves the thumbnail (`500 ms` by default). Increase it to make moving into the preview easier |
+| **Maximum preview width** | Default maximum width for hover previews (`720 px` by default, adjustable from `360` to `1600 px`, still constrained by the current browser window) |
 | **Detect artwork under preview** | On by default. Lets you switch previews to other thumbnails covered by an unpinned preview; turn it off if you prefer moving into an unpinned preview without switching artworks |
 | **Load original image** | Off by default. When enabled, upgrades the preview to the full-resolution original image after the standard preview loads (uses more time and bandwidth) |
 | **Auto-arrange pinned previews** | Off by default. When enabled, pinning a preview with the keyboard shortcut automatically resizes and docks it into the open space beside the page's thumbnails |
 | **Keyboard shortcuts** | Customize the keys for **Pin / unpin** (`S`), **Copy artwork link** (`C`), and **Submit to Nazurin** (`D`) using any distinct letter or number |
 | **Close preview after Nazurin submission** | Off by default. Automatically closes the corresponding preview window once Nazurin accepts the artwork link |
+| **Mark submitted artworks on lists** | On by default (active once Nazurin is configured). Displays a subtle green check badge on thumbnails recently submitted to Nazurin to prevent duplicate submissions |
 
 ## Multi-site support and website access
 
@@ -140,15 +143,15 @@ Once connected, you can submit works to Nazurin in several ways:
 - **Multi-page artworks:** Submitting a multi-image work always submits the entire artwork, regardless of which page you are viewing in the preview.
 - **Twitter/X tweets:** Hover over a tweet card (text, media, or timestamp) and press `D` to submit its link. Retweets submit the original tweet, and quote tweets submit the outer tweet. On tweet detail pages or the photo viewer, pressing `D` submits the tweet shown in the address bar.
 - **pixivision articles:** On a pixivision feature article, hover over a featured illustration, its title, or its credit block and press `D` to submit the underlying Pixiv artwork link directly.
-- **Queueing and retries:** Rapid submissions are automatically queued in order, with status notifications shown in the preview bar or the bottom-right corner of the page. If a request fails due to a network issue, simply press the key or click the icon again to retry.
+- **Queueing, pacing, progress, history, and retries:** Rapid submissions are queued persistently in the extension background worker (defaulting to `500 ms` between items and a `3000 ms` pause after every `5` items, configurable in settings or `0` to disable batch pauses), so **navigating away or closing the tab will not cancel queued submissions**. While a batch is running, supported tabs show a persistent bottom-right progress indicator and the P2 toolbar icon displays the remaining queue count (visible even after closing source tabs). Under **Nazurin → Recent submissions** in settings, you can inspect the latest 100 entries (with title, artist, timestamp, and status) and retry failed items with one click.
 
 > [!IMPORTANT]
 > **“Submitted to Nazurin” means your server has accepted the link, not that the download has finished.** Actual downloading and storage are handled by your Nazurin server—check your Telegram messages for the final result.
 
 ## Frequently asked questions
 
-1. **Why don't Pixiv animations (Ugoira) play?**
-   Animated works currently display their static cover image in the preview window.
+1. **Do Pixiv animations (Ugoira) play in the preview?**
+   Yes. P2 shows the cover image first, then loads and loops the Ugoira frames automatically with a pause/play button in the bottom bar (upgrading to the original-resolution animation when **Load original image** is enabled). If animation loading fails, the cover image remains visible.
 
 2. **Why can't I preview certain artworks?**
    Make sure your currently signed-in account has permission to view the work on the site (e.g., age-restricted, MyPixiv-only, deleted, or region-restricted works). P2 respects the site's access rules and does not bypass restrictions.

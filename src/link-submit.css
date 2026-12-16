@@ -19,6 +19,23 @@
 
 .p2-link-submit-toast[data-tone="success"] { border-color: rgba(24, 169, 107, 0.55); }
 .p2-link-submit-toast[data-tone="error"] { border-color: rgba(220, 63, 85, 0.6); }
+.p2-link-submit-toast[data-tone="progress"] { border-color: rgba(0, 166, 255, 0.55); }
+
+.p2-link-submit-toast[data-tone="progress"]::before {
+  content: "";
+  flex: 0 0 16px;
+  width: 16px;
+  height: 16px;
+  box-sizing: border-box;
+  border: 2px solid rgba(0, 166, 255, 0.28);
+  border-top-color: #00a6ff;
+  border-radius: 50%;
+  animation: p2-link-spin 650ms linear infinite;
+}
+
+@keyframes p2-link-spin {
+  to { transform: rotate(360deg); }
+}
 
 .p2-link-submit-toast[data-tone="success"]::before,
 .p2-link-submit-toast[data-tone="error"]::before {

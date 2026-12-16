@@ -6,7 +6,7 @@
   const demo = byId("timing-demo");
   const target = byId("timing-demo-target");
   const hint = byId("timing-demo-hint");
-  const wide = window.matchMedia("(min-width: 1280px)");
+  const wide = window.matchMedia("(min-width: 960px)");
   const swapHint = globalThis.P2SettingsMotion.create();
   const logo = new URL("../assets/icon.png", document.baseURI).href;
   const thumbnail = new URL("../assets/icon-128.png", document.baseURI).href;
@@ -23,6 +23,7 @@
   const readSettings = () => ({
     [settings.STORAGE_KEY]: byId("delay-number").value,
     [settings.RESIDUE_STORAGE_KEY]: byId("residue-number").value,
+    [settings.MAX_PREVIEW_WIDTH_STORAGE_KEY]: byId("max-width-number")?.value,
     [settings.STICKY_SHORTCUT_STORAGE_KEY]: readShortcut(),
     [settings.AUTO_ARRANGE_STORAGE_KEY]: byId("auto-arrange").checked
   });
@@ -63,9 +64,11 @@
     manager.beginHover({ anchor: target, image, work, workKey: work.key });
   });
   target.addEventListener("blur", () => manager.scheduleHoverClose(manager.hoverWindow));
-  for (const id of ["delay-number", "delay-range", "residue-number", "residue-range"]) {
-    byId(id).addEventListener("input", close);
-    byId(id).addEventListener("change", close);
+  for (const id of ["delay-number", "delay-range", "residue-number", "residue-range", "max-width-number", "max-width-range"]) {
+    const element = byId(id);
+    if (!element) continue;
+    element.addEventListener("input", close);
+    element.addEventListener("change", close);
   }
   byId("reset-button").addEventListener("click", close);
   document.addEventListener("visibilitychange", () => { if (document.hidden) close(); });

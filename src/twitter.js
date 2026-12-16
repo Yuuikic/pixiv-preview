@@ -15,7 +15,29 @@
     }
   }
 
-  function hoveredTweetUrl(pointer) {
+  function cleanText(value) {
+    return typeof value === "string" ? value.replace(/\s+/g, " ").trim() : "";
+  }
+
+  function extractTweetMeta(article, url) {
+    let artist = "";
+    let title = "";
+    if (article) {
+      const nameNode = article.querySelector?.('[data-testid="User-Name"]');
+      const rawName = cleanText(nameNode?.textContent);
+      if (rawName) artist = rawName.split("·")[0].trim().slice(0, 48);
+      title = cleanText(article.querySelector?.('[data-testid="tweetText"]')?.textContent).slice(0, 80);
+    }
+    if (!artist && url) {
+      try {
+        const handle = new URL(url).pathname.match(/^\/([a-zA-Z0-9_]{1,15})\/status\//)?.[1];
+        if (handle) artist = `@${handle}`;
+      } catch { /* ignore */ }
+    }
+    return { url, title, artist };
+  }
+
+  function hoveredTweetTarget(pointer) {
     if (!pointer) return null;
     // Resolve at keypress time: X can recycle timeline nodes or scroll under the pointer.
     const target = document.elementFromPoint(pointer.x, pointer.y);
@@ -27,21 +49,26 @@
       !link.parentElement?.closest('[role="link"]'));
     // The timestamp belongs to the outer tweet, even when hovering a quote or retweet.
     const permalink = links.find((link) => link.querySelector("time") && tweetUrlFromLink(link));
-    return permalink ? tweetUrlFromLink(permalink) :
+    const url = permalink ? tweetUrlFromLink(permalink) :
       links.map(tweetUrlFromLink).find(Boolean) || null;
+    return url ? extractTweetMeta(article, url) : null;
   }
 
-  function currentTweetUrl() {
+  function currentTweetTarget() {
     // Read on every keypress: navigating tweet details or X's photo viewer
     // changes the URL without reloading this content script.
     const url = new URL(location.href);
     if (!/^\/(?:[a-z0-9_]{1,15}|i\/web)\/status\/\d+(?:\/(?:photo|video)\/\d+)?\/?$/i.test(url.pathname)) return null;
-    return tweetUrlFromLink({ href: url.href });
+    const canonical = tweetUrlFromLink({ href: url.href });
+    if (!canonical) return null;
+    const article = document.querySelector?.(tweetSelector) || null;
+    return extractTweetMeta(article, canonical);
   }
 
   globalThis.P2LinkSubmit({
-    resolveTarget: (pointer) => currentTweetUrl() || hoveredTweetUrl(pointer),
-    createMessage: (tweetUrl) => ({ type: "pfp-nazurin-twitter-submit", tweetUrl }),
+    resolveTarget: (pointer) => currentTweetTarget() || hoveredTweetTarget(pointer),
+    toUrl: (target) => target.url,
+    toItem: (target) => target,
     duplicateKey: "tweetAlreadyQueued"
   });
 })();

@@ -30,14 +30,16 @@ npm run package
 
 ### 共享预览核心与站点适配器
 
-- `src/preview-core.js`：悬停生命周期、缩略图高亮、LRU 元数据缓存、图片加载/取消、浮窗布局、留驻/拖动/缩放/排列、快捷键、Esc 历史、Nazurin 串行队列和设置同步。核心不按域名分支，也不硬编码站点 API。
-- `src/content.js`：Pixiv 适配器，负责作品链接、Pixiv 元数据协议、图片域名验证、收藏按钮识别及收藏状态。文件名保留以延续现有入口。
+- `src/nazurin-queue.js`：后台持久化 Nazurin 串行队列与最近 100 条提交历史（`chrome.storage.local`），支持跨页面跳转/关闭标签、Service Worker 重启中断恢复、单条/批量重试、清空以及按停用/撤权 origin 取消。
+- `src/preview-core.js`：悬停生命周期、缩略图高亮、LRU 元数据缓存、图片加载/取消与相邻页预加载、底栏分辨率显示、浮窗布局、留驻/拖动/缩放/排列、快捷键、Esc 历史、后台 Nazurin 状态同步与列表已提交角标和设置同步。核心不按域名分支，也不硬编码站点 API。
+- `src/ugoira.js`：无依赖的 Pixiv 动图 ZIP 解析（STORE / `DecompressionStream`）、帧解码与 `<canvas>` 循环播放器。
+- `src/content.js`：Pixiv 适配器，负责作品链接、Pixiv 元数据与动图元数据协议、图片域名验证、收藏按钮识别及收藏状态。文件名保留以延续现有入口。
 - `src/board-preview.js`：Danbooru、yande.re、Konachan、Zerochan 适配器，共享加载超时、取消、图片域名校验及详情页目标选择。前三站读取同源 JSON；Zerochan 读取单个详情页的静态图片元素，不执行获取的 HTML。无原站收藏能力。
 - `src/twitter.js`、`src/pixivision.js` / `src/link-submit.js`：Twitter/X 与 pixivision 的链接选择、提交队列及反馈浮窗，不加载图片预览。每个页面只注册一个快捷键入口。
 
 适配器通过 `P2PreviewCore.start(adapter)` 注册。必需项为 `id`、`anchorSelector`、`workFromAnchor`、`safeImageUrl`、`load` 和 `submissionMessage`。作品统一为 `{key, id, url}`，其中 `key` 带站点命名空间（如 `pixiv:42`、`yandere:42`），避免缓存、队列和留驻窗口串站。`load(work, signal)` 返回 `{pages: [{regular, original, width, height}], degraded}` 并响应取消；无权限/网络/格式错误不得绕过验证或永久停留在加载状态。
 
-收藏通过可选 `bookmark` 能力提供；即时高亮、最小缩略图尺寸和详情页提交策略也由适配器声明。新增图站优先添加适配器与对应测试，不复制共享窗口/队列实现。API/图片只允许已审查的 HTTPS 来源，新增请求行为同时更新隐私说明。保留 Pixiv 的多页、原站收藏及 `Shift+D` 批量提交流程。
+收藏通过可选 `bookmark` 能力提供；Pixiv 动图通过可选 `loadUgoira(work, page, signal)` 能力提供；即时高亮、最小缩略图尺寸和详情页提交策略也由适配器声明。新增图站优先添加适配器与对应测试，不复制共享窗口/队列实现。API/图片只允许已审查的 HTTPS 来源，新增请求行为同时更新隐私说明。保留 Pixiv 的多页、原站收藏及 `Shift+D` 批量提交流程。
 
 ### 发布版本
 
@@ -83,9 +85,9 @@ Both settings surfaces group preview behavior, shortcuts and Nazurin, with websi
 
 ### Shared preview core and site adapters
 
-`src/preview-core.js` owns hover/highlight lifetime, metadata caching, image loading/cancellation, window layout/pinning/dragging/resizing/arrangement, keyboard and Escape handling, the Nazurin queue, and settings synchronization. It contains no site hostname/API branches. `src/content.js` is the Pixiv adapter, including native bookmark discovery/state; `src/board-preview.js` handles Danbooru, yande.re, Konachan, and Zerochan without native bookmarks. It fetches same-origin JSON for the first three and parses inert detail-page HTML for Zerochan. `src/twitter.js` and `src/pixivision.js` share `src/link-submit.js` for submission and feedback without preview code. Each page has one shortcut owner.
+`src/nazurin-queue.js` persists the background Nazurin submission queue and up to 100 recent history items in `chrome.storage.local`, recovering interrupted `sending` items on service worker restart, pacing requests at 1000 ms, and cancelling only on explicit site disable or permission revocation. `src/preview-core.js` owns hover/highlight lifetime, metadata caching, image loading/cancellation, adjacent-page prefetching, toolbar resolution display, window layout/pinning/dragging/resizing/arrangement, keyboard and Escape handling, submitted thumbnail badges, background queue sync, and settings synchronization. It contains no site hostname/API branches. `src/ugoira.js` provides zero-dependency ZIP extraction and `<canvas>` playback for Pixiv Ugoira frames. `src/content.js` is the Pixiv adapter, including Ugoira metadata and native bookmark discovery/state; `src/board-preview.js` handles Danbooru, yande.re, Konachan, and Zerochan without native bookmarks. It fetches same-origin JSON for the first three and parses inert detail-page HTML for Zerochan. `src/twitter.js` and `src/pixivision.js` share `src/link-submit.js` for submission and feedback without preview code. Each page has one shortcut owner.
 
-Register adapters with `P2PreviewCore.start(adapter)`. Required members are `id`, `anchorSelector`, `workFromAnchor`, `safeImageUrl`, `load`, and `submissionMessage`. A work is `{key, id, url}` with a site-namespaced key; `load(work, signal)` returns `{pages: [{regular, original, width, height}], degraded}` and honors cancellation. Distinguish user cancellation from timeouts so loading always terminates. Optional `bookmark`, thumbnail highlighting, size limits, and shortcut policies extend capabilities without copying core logic. New sites need adapter tests, reviewed HTTPS API/image origins, matching privacy disclosures, and regression coverage for Pixiv multipage/native bookmarks/Shift+D.
+Register adapters with `P2PreviewCore.start(adapter)`. Required members are `id`, `anchorSelector`, `workFromAnchor`, `safeImageUrl`, `load`, and `submissionMessage`. A work is `{key, id, url}` with a site-namespaced key; `load(work, signal)` returns `{pages: [{regular, original, width, height}], degraded}` and honors cancellation. Distinguish user cancellation from timeouts so loading always terminates. Optional `bookmark`, `loadUgoira`, thumbnail highlighting, size limits, and shortcut policies extend capabilities without copying core logic. New sites need adapter tests, reviewed HTTPS API/image origins, matching privacy disclosures, and regression coverage for Pixiv multipage/native bookmarks/Shift+D.
 
 ### Publish a version
 

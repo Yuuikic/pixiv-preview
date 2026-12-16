@@ -54,7 +54,9 @@ test("new clipboard and Nazurin settings have Chinese, Japanese, and English tra
   for (const language of ["en", "zh-CN", "zh-TW", "ja"]) {
     const i18n = load(language);
     for (const key of ["copyShortcut", "linkCopied", "linkCopyFailed", "nazurinAutoHide",
-      "nazurinAutoHideHint", "configureNazurinFirst", "nazurinShortcut", "nazurinUnsupportedUrl", "previewBehavior", "setupTitle", "setupHint", "setupFinish", "setupRestart", "pixivDefaultReady", "setupSteps", "settingsNavigation", "siteSupportLink", "siteGrantHint", "siteEnableAll", "siteGranted", "siteNotGranted", "sitePartiallyGranted", "timingDemoTitle", "timingDemoHint", "timingDemoStickyHint"]) {
+      "nazurinAutoHideHint", "configureNazurinFirst", "nazurinShortcut", "nazurinUnsupportedUrl", "previewBehavior", "setupTitle", "setupHint", "setupFinish", "setupRestart", "pixivDefaultReady", "setupSteps", "settingsNavigation", "siteSupportLink", "siteGrantHint", "siteEnableAll", "siteGranted", "siteNotGranted", "sitePartiallyGranted", "timingDemoTitle", "timingDemoHint", "timingDemoStickyHint",
+      "maxPreviewWidth", "compactPreview", "largerPreview", "maxPreviewWidthHint", "loadingUgoira", "ugoiraPreview", "ugoiraOriginal", "ugoiraFailed", "pauseAnimation", "playAnimation",
+      "nazurinSubmittedBadge", "nazurinSubmittedBadgeHint", "nazurinHistoryTitle", "nazurinHistoryEmpty", "nazurinRetryAll", "nazurinClearHistory", "retry", "nazurinHistoryCleared", "nazurinRetryQueued", "nazurinStatusQueued", "nazurinStatusSending", "nazurinStatusAccepted", "nazurinStatusFailed", "nazurinProgress", "nazurinPacing", "nazurinPacingBeforeGap", "nazurinPacingBetweenGapAndBatch", "nazurinPacingBetweenBatchAndPause", "nazurinPacingAfterPause", "nazurinPacingHint", "nazurinItemGapLabel", "nazurinBatchSizeLabel", "nazurinBatchPauseLabel", "nazurinInterrupted", "submittedBadgeTitle"]) {
       assert.notEqual(i18n.t(key), key);
       assert.ok(language === "en" ? /[A-Za-z]/.test(i18n.t(key)) : /[\u3040-\u30ff\u4e00-\u9fff]/.test(i18n.t(key)));
     }

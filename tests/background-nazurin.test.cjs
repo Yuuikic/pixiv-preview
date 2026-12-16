@@ -23,7 +23,8 @@ function createHarness({
   konachanNetToCom = true,
   version = "1.2.0",
   localState = {},
-  openOptionsFails = false
+  openOptionsFails = false,
+  action = null
 } = {}) {
   let listener;
   let installedListener;
@@ -51,6 +52,7 @@ function createHarness({
       }
     },
     chrome: {
+      ...(action ? { action } : {}),
       runtime: {
         id: "pixiv-preview-test",
         getManifest() { return { version }; },
@@ -94,7 +96,7 @@ function createHarness({
   context.globalThis = context;
   context.importScripts = (...files) => {
     for (const file of files) {
-      assert.ok(["settings.js", "nazurin-sites.js", "site-access.js"].includes(file));
+      assert.ok(["settings.js", "nazurin-sites.js", "site-access.js", "nazurin-queue.js"].includes(file));
       vm.runInContext(file === "settings.js" ? settingsSource :
         fs.readFileSync(path.join(projectRoot, "src", file), "utf8"), context, { filename: file });
     }
@@ -601,4 +603,130 @@ test("pixivision submits Pixiv links through the existing configuration and perm
       "https://www.pixivision.net/zh/a/11692"), { ok: false, status: "invalid-response" });
   }
   assert.equal(h.fetchCalls.length, 0);
+});
+
+test("ugoira metadata route serves enabled Pixiv senders, validates inputs, isolates non-Pixiv senders, and cancels", async () => {
+  const payload = { error: false, body: { src: "https://i.pximg.net/zip.zip", frames: [{ file: "0.jpg", delay: 60 }] } };
+  const h = createHarness({ response: { ok: true, status: 200, json: async () => payload } });
+  const result = await h.dispatch({ type: "pfp-get-ugoira-meta", illustId: "12345", requestId: "ugo-1" });
+  assert.deepEqual(result, { ok: true, payload });
+  assert.equal(h.fetchCalls[0][0], "https://www.pixiv.net/ajax/illust/12345/ugoira_meta?lang=zh");
+
+  for (const badMessage of [
+    { type: "pfp-get-ugoira-meta", illustId: "bad", requestId: "ugo-2" },
+    { type: "pfp-get-ugoira-meta", illustId: "123", requestId: "bad/id" }
+  ]) {
+    const invalid = await h.dispatch(badMessage);
+    assert.deepEqual(invalid, { ok: false, error: "invalid-request" });
+  }
+
+  for (const senderUrl of ["https://x.com/home", "https://www.pixivision.net/zh/a/1", "https://danbooru.donmai.us/posts"]) {
+    await assert.rejects(
+      h.dispatch({ type: "pfp-get-ugoira-meta", illustId: "123", requestId: "ugo-3" }, senderUrl),
+      /not handled/
+    );
+  }
+
+  let signal;
+  let started;
+  const ready = new Promise((resolve) => { started = resolve; });
+  const cancelHarness = createHarness({
+    fetchImpl: (_url, options) => new Promise((_resolve, reject) => {
+      signal = options.signal;
+      signal.addEventListener("abort", () => reject(new DOMException("aborted", "AbortError")));
+      started();
+    })
+  });
+  const pending = cancelHarness.dispatch({ type: "pfp-get-ugoira-meta", illustId: "99", requestId: "ugo-cancel" });
+  await ready;
+  await cancelHarness.dispatch({ type: "pfp-cancel-ugoira", requestId: "ugo-cancel" });
+  assert.equal(signal.aborted, true);
+  assert.deepEqual(await pending, { ok: false, error: "aborted" });
+});
+
+test("background queue enqueue isolates sender sites, checks readiness, and manages history/retry/clear from extension pages only", async () => {
+  const h = createHarness();
+  const enqueued = await h.dispatch({
+    type: "p2-nazurin-enqueue",
+    items: [
+      { url: "https://www.pixiv.net/artworks/42" },
+      { url: "https://yande.re/post/show/99" }
+    ]
+  }, "https://www.pixiv.net/");
+  assert.equal(enqueued.ok, true);
+  assert.equal(enqueued.entries.length, 1);
+  assert.equal(enqueued.entries[0].workKey, "pixiv:42");
+
+  for (let i = 0; i < 25; i += 1) await Promise.resolve();
+  assert.equal(h.fetchCalls.length, 1);
+  assert.deepEqual(JSON.parse(h.fetchCalls[0][1].body), { url: "https://www.pixiv.net/artworks/42" });
+
+  // Web pages cannot read history, retry, or clear history.
+  for (const type of ["p2-nazurin-history", "p2-nazurin-retry", "p2-nazurin-clear-history"]) {
+    await assert.rejects(h.dispatch({ type }, "https://www.pixiv.net/"), /not handled/);
+  }
+
+  // Trusted extension sender can read and clear history.
+  const extSender = "chrome-extension://pixiv-preview-test/popup/popup.html";
+  const listed = await h.dispatch({ type: "p2-nazurin-history" }, extSender);
+  assert.equal(listed.ok, true);
+  assert.equal(listed.items.length, 1);
+  assert.equal(listed.items[0].status, "accepted");
+
+  const cleared = await h.dispatch({ type: "p2-nazurin-clear-history" }, extSender);
+  assert.deepEqual(cleared, { ok: true, remaining: 0 });
+  assert.deepEqual((await h.dispatch({ type: "p2-nazurin-history" }, extSender)).items, []);
+
+  // Unverified/unconfigured/unpermitted services reject enqueue before adding entries.
+  for (const [options, expected] of [
+    [{ verified: false }, "not-verified"],
+    [{ permitted: false }, "permission-missing"],
+    [{ host: null }, "not-configured"]
+  ]) {
+    const blocked = createHarness(options);
+    const result = await blocked.dispatch({
+      type: "p2-nazurin-enqueue",
+      items: [{ url: "https://www.pixiv.net/artworks/42" }]
+    });
+    assert.deepEqual(result, { ok: false, status: expected });
+  }
+});
+
+test("toolbar action badge reflects active count, success check, failure count, and never leaks title/artist to Nazurin", async () => {
+  const badgeUpdates = [];
+  let shouldFail = false;
+  const action = {
+    async setBadgeText(details) { badgeUpdates.push({ op: "text", ...details }); },
+    async setBadgeBackgroundColor(details) { badgeUpdates.push({ op: "color", ...details }); },
+    async setBadgeTextColor(details) { badgeUpdates.push({ op: "textColor", ...details }); }
+  };
+  const h = createHarness({
+    action,
+    fetchImpl: async () => shouldFail
+      ? { ok: false, status: 500 }
+      : { ok: true, status: 200, json: async () => ({ error: 0 }) }
+  });
+  await h.dispatch({
+    type: "p2-nazurin-enqueue",
+    items: [{ url: "https://www.pixiv.net/artworks/42", title: "Secret Local Title", artist: "Artist Name" }]
+  });
+  for (let i = 0; i < 25; i += 1) await Promise.resolve();
+
+  // Only canonical URL is sent to Nazurin.
+  assert.deepEqual(JSON.parse(h.fetchCalls[0][1].body), { url: "https://www.pixiv.net/artworks/42" });
+  assert.ok(badgeUpdates.some((entry) => entry.op === "text" && entry.text === "1"));
+  assert.ok(badgeUpdates.some((entry) => entry.op === "text" && entry.text === "✓"));
+
+  shouldFail = true;
+  badgeUpdates.length = 0;
+  await h.dispatch({
+    type: "p2-nazurin-enqueue",
+    items: [{ url: "https://www.pixiv.net/artworks/43", title: "Fail Title", artist: "Artist B" }]
+  });
+  for (let i = 0; i < 25; i += 1) await Promise.resolve();
+  assert.ok(badgeUpdates.some((entry) => entry.op === "text" && entry.text === "1" &&
+    badgeUpdates.some((c) => c.op === "color" && c.color === "#dc3f55")));
+
+  await h.dispatch({ type: "p2-nazurin-clear-history" }, "chrome-extension://pixiv-preview-test/popup/popup.html");
+  assert.equal(badgeUpdates.at(-1).text, "");
 });

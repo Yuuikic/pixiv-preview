@@ -32,7 +32,9 @@
     const base = ["src/site-session.js", "src/settings.js", "src/i18n.js", "src/nazurin-sites.js"];
     const linkOnly = site === "twitter" || site === "pixivision";
     const js = linkOnly ? [...base, "src/link-submit.js", `src/${site}.js`] :
-      [...base, "src/preview-core.js", site === "pixiv" ? "src/content.js" : "src/board-preview.js"];
+      site === "pixiv"
+        ? [...base, "src/preview-core.js", "src/ugoira.js", "src/content.js"]
+        : [...base, "src/preview-core.js", "src/board-preview.js"];
     return { origin: url.origin, matches: [`${url.origin}/*`], js,
       css: [linkOnly ? "src/link-submit.css" : "src/preview.css"],
       runAt: "document_idle", allFrames: false, persistAcrossSessions: true };

@@ -34,7 +34,7 @@ const requiredFiles = [
   "assets/icon.png", "assets/nazurin-48.png", "options/options.html", "options/timing-demo.js", "options/settings-motion.js", "popup/popup.html", "popup/popup.css",
   "popup/popup.js", "src/background.js", "src/content.js", "src/i18n.js",
   "src/preview.css", "src/settings.js", "src/twitter.js", "src/pixivision.js", "src/link-submit.js", "src/link-submit.css",
-  "src/nazurin-sites.js", "src/preview-core.js", "src/board-preview.js", "src/site-access.js", "src/site-session.js", "popup/site-access.js", "options/onboarding.js"
+  "src/nazurin-sites.js", "src/nazurin-queue.js", "src/preview-core.js", "src/ugoira.js", "src/board-preview.js", "src/site-access.js", "src/site-session.js", "popup/site-access.js", "options/onboarding.js"
 ];
 for (const file of requiredFiles) {
   if (!existsSync(join(root, file))) fail(`missing ${file}`);
@@ -86,7 +86,7 @@ for (const file of filesUnder(root)) {
   if (statSync(file).size > 5 * 1024 * 1024) fail(`${path} exceeds 5 MiB`);
 }
 
-for (const file of ["src/background.js", "src/content.js", "src/twitter.js", "src/pixivision.js", "src/link-submit.js", "src/i18n.js", "src/settings.js", "src/nazurin-sites.js", "src/preview-core.js", "src/board-preview.js", "popup/popup.js", "popup/site-access.js", "src/site-access.js", "src/site-session.js", "options/onboarding.js", "options/timing-demo.js", "options/settings-motion.js"]) {
+for (const file of ["src/background.js", "src/content.js", "src/twitter.js", "src/pixivision.js", "src/link-submit.js", "src/i18n.js", "src/settings.js", "src/nazurin-sites.js", "src/nazurin-queue.js", "src/preview-core.js", "src/ugoira.js", "src/board-preview.js", "popup/popup.js", "popup/site-access.js", "src/site-access.js", "src/site-session.js", "options/onboarding.js", "options/timing-demo.js", "options/settings-motion.js"]) {
   const result = spawnSync(process.execPath, ["--check", join(root, file)], { encoding: "utf8" });
   if (result.status !== 0) fail(`${file} has invalid JavaScript\n${result.stderr.trim()}`);
 }

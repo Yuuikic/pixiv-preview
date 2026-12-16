@@ -23,6 +23,11 @@ test("six product sites and pixivision register one adapter, with previews on fi
     assert.deepEqual(Array.from(entry.matches), [`${url}*`]);
     assert.ok(entry.js.includes(`src/${file}`));
     assert.equal(entry.js.includes("src/preview-core.js"), !["twitter", "pixivision"].includes(site));
+    assert.equal(entry.js.includes("src/ugoira.js"), site === "pixiv");
+    if (site === "pixiv") {
+      assert.ok(entry.js.indexOf("src/ugoira.js") > entry.js.indexOf("src/preview-core.js"));
+      assert.ok(entry.js.indexOf("src/ugoira.js") < entry.js.indexOf("src/content.js"));
+    }
     assert.equal(entry.allFrames, false);
   }
 });
