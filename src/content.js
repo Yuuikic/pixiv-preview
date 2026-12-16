@@ -43,6 +43,9 @@
       return regular ? [{ regular, original, width, height }] : [];
     });
     if (pages.length === 0) throw new Error("Pixiv metadata did not contain displayable pages");
+    if (pages.length === 1 && /_ugoira\d+\./i.test(pages[0].original || "")) {
+      pages[0].isUgoira = true;
+    }
     return { pages, degraded: false };
   }
 
@@ -183,6 +186,141 @@
     return [button, ...button.querySelectorAll("*")].some(elementHasRedPaint);
   }
 
+  function isSafeUgoiraFrameName(value) {
+    return typeof value === "string" && value.length > 0 &&
+      !value.includes("/") && !value.includes("\\") && !value.includes("\0") && value !== "." && value !== "..";
+  }
+
+  function normalizeUgoiraMeta(payload) {
+    const body = payload && !payload.error && typeof payload.body === "object" ? payload.body : null;
+    const src = safeImageUrl(body?.src);
+    const originalSrc = safeImageUrl(body?.originalSrc);
+    const rawFrames = Array.isArray(body?.frames) ? body.frames : null;
+    if (!src || !rawFrames || rawFrames.length === 0 || rawFrames.length > 1000) {
+      throw new Error("Pixiv returned an unsupported ugoira metadata response");
+    }
+    const frames = rawFrames.map((frame) => {
+      const file = frame && typeof frame === "object" ? frame.file : null;
+      const delay = Number(frame?.delay);
+      if (!isSafeUgoiraFrameName(file) || !Number.isFinite(delay) || delay <= 0) {
+        throw new Error("Pixiv returned invalid ugoira frame metadata");
+      }
+      return { file, delay };
+    });
+    const mimeType = typeof body?.mime_type === "string" ? body.mime_type : "image/jpeg";
+    return { src, originalSrc, mimeType, frames };
+  }
+
+  function requestUgoiraMeta(illustId, signal) {
+    const requestId = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`;
+    return new Promise((resolve, reject) => {
+      let settled = false;
+      const finish = (callback, value) => {
+        if (settled) return;
+        settled = true;
+        signal.removeEventListener("abort", handleAbort);
+        callback(value);
+      };
+      const handleAbort = () => {
+        globalThis.P2PreviewCore.cancelRequest({ type: "pfp-cancel-ugoira", requestId });
+        finish(reject, new DOMException("Ugoira metadata request cancelled", "AbortError"));
+      };
+      if (signal.aborted) {
+        handleAbort();
+        return;
+      }
+      signal.addEventListener("abort", handleAbort, { once: true });
+      try {
+        globalThis.chrome.runtime.sendMessage(
+          { type: "pfp-get-ugoira-meta", illustId, requestId },
+          (response) => {
+            if (globalThis.chrome.runtime.lastError) {
+              finish(reject, new Error(globalThis.chrome.runtime.lastError.message));
+              return;
+            }
+            if (!response?.ok) {
+              const error = response?.error === "aborted"
+                ? new DOMException("Ugoira metadata request cancelled", "AbortError")
+                : new Error("Pixiv ugoira metadata request failed");
+              finish(reject, error);
+              return;
+            }
+            finish(resolve, response.payload);
+          }
+        );
+      } catch (error) {
+        finish(reject, error);
+      }
+    });
+  }
+
+  function cleanMetaText(value) {
+    return typeof value === "string" ? value.replace(/\s+/g, " ").trim() : "";
+  }
+
+  function parsePixivDecoratedTitle(raw, knownArtist = "") {
+    let text = cleanMetaText(raw).replace(/\s*[-–]\s*pixiv$/i, "");
+    let artist = cleanMetaText(knownArtist);
+    if (!text) return { title: "", artist };
+
+    const suffixMatch = text.match(
+      /^(.*?)\s+[-–]\s+(.+?)(?:的插[画畫]|的漫[画畫]|のイラスト|のマンガ|'s\s+(?:illustrations?|manga|artworks?|art))$/i
+    );
+    if (suffixMatch) {
+      text = cleanMetaText(suffixMatch[1]);
+      if (!artist) artist = cleanMetaText(suffixMatch[2]);
+    } else if (artist) {
+      const escapedArtist = artist.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+      text = text.replace(new RegExp(`\\s+[-–]\\s+${escapedArtist}$`), "").trim();
+    }
+
+    text = text.replace(/^#\S+\s+(?=\S)/, "").trim();
+    return { title: text, artist };
+  }
+
+  function extractPixivCardMeta(anchor, illustId) {
+    if (!anchor) return { title: "", artist: "" };
+    let title = "";
+    let artist = "";
+    let container = anchor.parentElement || null;
+    for (let depth = 0; container && depth < 4; depth += 1, container = container.parentElement || null) {
+      const artworkLinks = Array.from(container.querySelectorAll?.('a[href*="/artworks/"]') || []);
+      const ids = new Set(artworkLinks.map(extractIllustId).filter(Boolean));
+      if (ids.size > 1 || (ids.size === 1 && !ids.has(illustId))) break;
+      if (!title) {
+        const textLink = artworkLinks.find((link) => extractIllustId(link) === illustId &&
+          !link.querySelector?.("img") && cleanMetaText(link.textContent));
+        if (textLink) title = cleanMetaText(textLink.textContent);
+      }
+      if (!artist) {
+        const userLink = Array.from(container.querySelectorAll?.('a[href*="/users/"]') || [])
+          .find((link) => cleanMetaText(link.textContent));
+        if (userLink) artist = cleanMetaText(userLink.textContent);
+      }
+      if (title && artist) break;
+    }
+    if (!title || !artist) {
+      const imgAlt = anchor.querySelector?.("img")?.getAttribute?.("alt") || anchor.querySelector?.("img")?.alt;
+      const parsed = parsePixivDecoratedTitle(imgAlt, artist);
+      if (!title) title = parsed.title;
+      if (!artist) artist = parsed.artist;
+    }
+    return { title, artist };
+  }
+
+  function extractPixivDetailMeta() {
+    let artist = cleanMetaText(
+      Array.from(document.querySelectorAll?.('aside a[href*="/users/"], main a[href*="/users/"]') || [])
+        .find((link) => cleanMetaText(link.textContent))?.textContent
+    );
+    let title = cleanMetaText(document.querySelector?.("main h1, h1")?.textContent);
+    if (!title || !artist) {
+      const parsed = parsePixivDecoratedTitle(document.title, artist);
+      if (!title) title = parsed.title;
+      if (!artist) artist = parsed.artist;
+    }
+    return { title, artist };
+  }
 
   function workFromAnchor(anchor) {
     const id = extractIllustId(anchor);
@@ -193,15 +331,25 @@
     id: "pixiv",
     anchorSelector: 'a[href*="/artworks/"]',
     workFromAnchor,
+    extractMeta(work, anchor) {
+      return anchor ? extractPixivCardMeta(anchor, work?.id) : extractPixivDetailMeta();
+    },
     safeImageUrl,
     async load(work, signal) {
       return normalizeArtworkResponse(work.id, await requestArtworkPages(work.id, signal));
+    },
+    async loadUgoira(work, page, signal) {
+      if (page?.ugoiraMeta) return page.ugoiraMeta;
+      const meta = normalizeUgoiraMeta(await requestUgoiraMeta(work.id, signal));
+      if (page) page.ugoiraMeta = meta;
+      return meta;
     },
     resolveSubmission(manager) {
       const url = globalThis.P2NazurinSites?.currentWorkUrl(window.location.href);
       if (url) {
         const id = new URL(url).pathname.split("/").pop();
-        const work = { key: `pixiv:${id}`, id, url };
+        const meta = extractPixivDetailMeta();
+        const work = { key: `pixiv:${id}`, id, url, ...meta };
         return { work, workKey: work.key };
       }
       return manager.topmostWindow();

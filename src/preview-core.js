@@ -45,7 +45,6 @@
     const ORIGINAL_DELAY_MS = 700;
     const POINTER_GAP_PX = 16;
     const VIEWPORT_MARGIN_PX = 8;
-    const MAX_PREVIEW_WIDTH_PX = 720;
     const MAX_STICKY_WIDTH_PX = 1200;
     const MIN_STICKY_WIDTH_PX = 320;
     const MIN_ARTWORK_SIZE_PX = adapter.minImageSize || 72;
@@ -74,11 +73,13 @@
     let occludedSwitchEnabled = settings.DEFAULT_OCCLUDED_SWITCH_ENABLED;
     let originalUpgradeEnabled = settings.DEFAULT_ORIGINAL_UPGRADE_ENABLED;
     let autoArrangeEnabled = settings.DEFAULT_AUTO_ARRANGE_ENABLED;
+    let maxPreviewWidthPx = settings.DEFAULT_MAX_PREVIEW_WIDTH_PX;
     let stickyShortcutCode = settings.DEFAULT_STICKY_SHORTCUT_CODE;
     let copyShortcutCode = settings.DEFAULT_COPY_SHORTCUT_CODE;
     let nazurinShortcutCode = settings.DEFAULT_NAZURIN_SHORTCUT_CODE;
     let nazurinEnabled = false;
     let nazurinAutoHide = settings.DEFAULT_NAZURIN_AUTO_HIDE;
+    let nazurinBadgeEnabled = settings.DEFAULT_NAZURIN_BADGE;
 
     class LruCache {
       constructor(limit) {
@@ -132,6 +133,32 @@
         svg.append(child);
       }
       return svg;
+    }
+
+    function requestNazurinEnqueue(items) {
+      return new Promise((resolve) => {
+        try {
+          globalThis.chrome.runtime.sendMessage(
+            {
+              type: "p2-nazurin-enqueue",
+              items: items.map((item) => typeof item === "string"
+                ? { url: item }
+                : { url: item.url, title: item.title || "", artist: item.artist || "" })
+            },
+            (response) => {
+              if (globalThis.chrome.runtime.lastError) {
+                resolve({ ok: false, status: "background-unavailable" });
+                return;
+              }
+              resolve(response && typeof response === "object"
+                ? response
+                : { ok: false, status: "invalid-response" });
+            }
+          );
+        } catch {
+          resolve({ ok: false, status: "background-unavailable" });
+        }
+      });
     }
 
     function requestNazurinSubmit(work, requestId) {
@@ -224,6 +251,14 @@
           abortController: null,
           originalTimer: 0,
           pendingImageLoads: new Map(),
+          prefetchedUrls: new Set(),
+          prefetchImages: new Set(),
+          ugoiraAbortController: null,
+          ugoiraUpgradeAbortController: null,
+          ugoiraUpgradeTimer: 0,
+          ugoiraPlayer: null,
+          ugoiraCanvas: null,
+          ugoiraQuality: null,
           baseStageWidth: 320,
           userScale: 1,
           userResized: false,
@@ -278,7 +313,11 @@
 
         const toolbar = createElement("div", "pfp-toolbar");
         toolbar.hidden = adapter.toolbar === false;
+        const meta = createElement("div", "pfp-meta");
         const status = createElement("span", "pfp-status", "");
+        const resolution = createElement("span", "pfp-resolution", "");
+        resolution.hidden = true;
+        meta.append(status, resolution);
         const pages = createElement("div", "pfp-pages");
         const previous = createButton("pfp-previous-button", t("previousPage"));
         previous.textContent = "‹";
@@ -286,6 +325,13 @@
         const next = createButton("pfp-next-button", t("nextPage"));
         next.textContent = "›";
         pages.append(previous, counter, next);
+        const ugoiraToggle = createButton("pfp-ugoira-toggle", t("pauseAnimation"));
+        ugoiraToggle.hidden = true;
+        ugoiraToggle.setAttribute("aria-pressed", "false");
+        ugoiraToggle.append(
+          createSvgIcon("pfp-ugoira-pause-icon", "M7 5h3.5v14H7zm6.5 0H17v14h-3.5z"),
+          createSvgIcon("pfp-ugoira-play-icon", "M8 5v14l11-7z")
+        );
 
         const tools = createElement("div", "pfp-tools");
         const bookmark = createButton("pfp-bookmark-button", t("bookmark"));
@@ -321,7 +367,7 @@
         stickyHint.setAttribute("aria-pressed", "false");
         const close = createButton("pfp-close-button", t("closeCurrent"));
         close.append(createSvgIcon("pfp-close-icon", "M6 6l12 12M18 6 6 18"));
-        toolbar.append(status, pages, tools, stickyHint, close);
+        toolbar.append(meta, pages, ugoiraToggle, tools, stickyHint, close);
         root.append(stage, toolbar);
 
         for (const direction of ["n", "e", "s", "w", "ne", "se", "sw", "nw"]) {
@@ -334,6 +380,7 @@
 
         listen(previous, "click", (event) => { event.stopPropagation(); this.showPage(this.pageIndex - 1); });
         listen(next, "click", (event) => { event.stopPropagation(); this.showPage(this.pageIndex + 1); });
+        listen(ugoiraToggle, "click", (event) => { event.stopPropagation(); this.toggleUgoiraPlayback(); });
         listen(bookmark, "click", (event) => { event.stopPropagation(); this.toggleBookmark(); });
         listen(open, "click", (event) => {
           event.stopPropagation();
@@ -370,8 +417,8 @@
         listen(toolbar, "pointerdown", (event) => this.startDrag(event));
         document.documentElement.append(root);
 
-        return { root, stage, imageLayer, loading, loadingLabel, error, toolbar, status, pages,
-          previous, counter, next, tools, bookmark, open, nazurin, stickyHint, stickyKey, stickyLabel, close };
+        return { root, stage, imageLayer, loading, loadingLabel, error, toolbar, meta, status, resolution, pages,
+          previous, counter, next, ugoiraToggle, tools, bookmark, open, nazurin, stickyHint, stickyKey, stickyLabel, close };
       }
 
       async open() {
@@ -414,6 +461,7 @@
         if (placeholder) this.ui.imageLayer.append(placeholder);
         this.ui.loadingLabel.textContent = t("readingArtwork");
         this.ui.status.textContent = t("readingArtwork");
+        this.updateResolution(null);
         this.ui.error.textContent = "";
         this.ui.root.classList.remove("pfp-has-error");
         this.ui.root.classList.add("pfp-is-visible", "pfp-is-loading", "pfp-is-positioning");
@@ -425,10 +473,12 @@
       showError(message) {
         if (this.closed) return;
         this.clearOriginalTimer();
+        this.stopUgoira();
         this.cancelPendingImageLoads();
         this.ui.imageLayer.replaceChildren();
         this.ui.error.textContent = message;
         this.ui.status.textContent = t("previewUnavailableStatus");
+        this.updateResolution(null);
         this.ui.root.classList.remove("pfp-is-loading");
         this.ui.root.classList.add("pfp-is-visible", "pfp-has-error");
         this.ui.root.setAttribute("aria-hidden", "false");
@@ -439,6 +489,7 @@
       async showPage(nextIndex) {
         if (this.closed || !this.metadata || nextIndex < 0 || nextIndex >= this.metadata.pages.length) return;
         this.clearOriginalTimer();
+        this.stopUgoira();
         this.cancelPendingImageLoads();
         const renderRevision = ++this.renderRevision;
         this.pageIndex = nextIndex;
@@ -452,8 +503,9 @@
         this.updateControls();
 
         const page = this.metadata.pages[nextIndex];
+        this.updateResolution(page);
         this.applyPageSize(page, { animate: !this.userResized });
-        const placeholder = this.createThumbnailPlaceholder();
+        const placeholder = nextIndex === 0 ? this.createThumbnailPlaceholder() : null;
         if (placeholder) this.ui.imageLayer.append(placeholder);
         const baseLoad = this.createImageLoad(page.regular, "pfp-image pfp-image-base", page, "preview");
         this.ui.imageLayer.append(baseLoad.image);
@@ -469,6 +521,7 @@
             page.displayHeight = baseLoad.image.naturalHeight;
             this.applyPageSize(page, { animate: false });
           }
+          this.updateResolution(page, baseLoad.image);
           baseLoad.image.classList.add("pfp-is-ready");
           this.ui.stage.classList.add("pfp-has-ready-image");
           placeholder?.classList.add("pfp-is-hidden");
@@ -477,7 +530,10 @@
           if (placeholder) window.setTimeout(() => {
             if (this.isCurrentRender(renderRevision)) placeholder.remove();
           }, 190);
-          if (originalUpgradeEnabled && !this.metadata.degraded && page.original && page.original !== page.regular) {
+          if (!this.metadata.degraded) this.prefetchAdjacentPages(nextIndex);
+          if (page.isUgoira && adapter.loadUgoira && globalThis.P2Ugoira && !this.metadata.degraded) {
+            void this.startUgoira(page, renderRevision);
+          } else if (originalUpgradeEnabled && !this.metadata.degraded && page.original && page.original !== page.regular) {
             this.scheduleOriginalUpgrade(page.original, renderRevision, this.sticky ? 0 : ORIGINAL_DELAY_MS);
           }
         } catch {
@@ -562,6 +618,22 @@
 
       applyOriginalSetting() {
         if (this.closed) return;
+        const page = this.metadata?.pages[this.pageIndex];
+        if (page?.isUgoira) {
+          if (!originalUpgradeEnabled) {
+            this.clearUgoiraUpgrade();
+            if (this.ugoiraPlayer && this.ugoiraQuality === "standard") {
+              this.ui.status.textContent = t("ugoiraPreview");
+            }
+            return;
+          }
+          if (this.ugoiraPlayer && this.ugoiraQuality === "standard" &&
+              page.ugoiraMeta?.originalSrc && page.ugoiraMeta.originalSrc !== page.ugoiraMeta.src &&
+              !this.ugoiraUpgradeAbortController) {
+            this.scheduleUgoiraOriginalUpgrade(page.ugoiraMeta, this.renderRevision, this.sticky ? 0 : ORIGINAL_DELAY_MS);
+          }
+          return;
+        }
         if (!originalUpgradeEnabled) {
           this.clearOriginalTimer();
           this.cancelOriginalLoads();
@@ -571,11 +643,194 @@
           }
           return;
         }
-        const page = this.metadata?.pages[this.pageIndex];
         if (page?.original && page.original !== page.regular &&
             this.ui.imageLayer.querySelector(".pfp-image-base.pfp-is-ready") &&
             !this.ui.imageLayer.querySelector(".pfp-image-upgrade.pfp-is-ready")) {
           this.scheduleOriginalUpgrade(page.original, this.renderRevision, this.sticky ? 0 : ORIGINAL_DELAY_MS);
+        }
+      }
+
+      updateResolution(page, fallbackImage = null) {
+        if (!page || this.metadata?.degraded) {
+          this.ui.resolution.hidden = true;
+          this.ui.resolution.textContent = "";
+          this.ui.resolution.removeAttribute("title");
+          return;
+        }
+        const width = Number(page.originalWidth || page.width || fallbackImage?.naturalWidth || 0);
+        const height = Number(page.originalHeight || page.height || fallbackImage?.naturalHeight || 0);
+        if (Number.isFinite(width) && width > 0 && Number.isFinite(height) && height > 0) {
+          const text = `${Math.round(width)}×${Math.round(height)}`;
+          this.ui.resolution.textContent = text;
+          this.ui.resolution.title = text;
+          this.ui.resolution.hidden = false;
+        } else {
+          this.ui.resolution.hidden = true;
+          this.ui.resolution.textContent = "";
+          this.ui.resolution.removeAttribute("title");
+        }
+      }
+
+      prefetchAdjacentPages(currentIndex) {
+        const pages = this.metadata?.pages;
+        if (!Array.isArray(pages) || pages.length <= 1) return;
+        for (const index of [currentIndex + 1, currentIndex - 1]) {
+          if (index < 0 || index >= pages.length) continue;
+          const url = pages[index]?.regular;
+          if (!url || this.prefetchedUrls.has(url)) continue;
+          this.prefetchedUrls.add(url);
+          const image = document.createElement("img");
+          image.decoding = "async";
+          const cleanup = () => {
+            image.removeEventListener("load", cleanup);
+            image.removeEventListener("error", cleanup);
+            this.prefetchImages.delete(image);
+          };
+          image.addEventListener("load", cleanup);
+          image.addEventListener("error", cleanup);
+          this.prefetchImages.add(image);
+          image.src = url;
+        }
+      }
+
+      cancelPrefetchLoads() {
+        for (const image of this.prefetchImages) {
+          image.removeAttribute("src");
+        }
+        this.prefetchImages.clear();
+      }
+
+      async startUgoira(page, renderRevision) {
+        if (!this.isCurrentRender(renderRevision)) return;
+        const controller = new AbortController();
+        this.ugoiraAbortController = controller;
+        this.ui.loadingLabel.textContent = t("loadingUgoira");
+        this.ui.root.classList.add("pfp-is-loading-ugoira");
+        try {
+          const meta = await adapter.loadUgoira(this.work, page, controller.signal);
+          if (!this.isCurrentRender(renderRevision) || controller.signal.aborted) return;
+          const animation = await globalThis.P2Ugoira.loadUgoiraZip({
+            zipUrl: meta.src,
+            frames: meta.frames,
+            mimeType: meta.mimeType,
+            signal: controller.signal,
+            onProgress: ({ loaded, total }) => {
+              if (!this.isCurrentRender(renderRevision) || controller.signal.aborted || total <= 0) return;
+              const percent = Math.min(99, Math.max(1, Math.round((loaded / total) * 100)));
+              this.ui.loadingLabel.textContent = `${t("loadingUgoira")} ${percent}%`;
+            }
+          });
+          if (!this.isCurrentRender(renderRevision) || controller.signal.aborted) {
+            animation.dispose();
+            return;
+          }
+          const canvas = createElement("canvas", "pfp-image pfp-ugoira-canvas");
+          this.ui.imageLayer.append(canvas);
+          this.ugoiraCanvas = canvas;
+          this.ugoiraPlayer = globalThis.P2Ugoira.createPlayer({
+            canvas,
+            animation,
+            onStateChange: (paused) => this.updateUgoiraToggleUi(paused)
+          });
+          this.ugoiraQuality = "standard";
+          this.ugoiraPlayer.start();
+          this.ui.root.classList.remove("pfp-is-loading-ugoira");
+          this.ui.ugoiraToggle.hidden = false;
+          this.updateUgoiraToggleUi(false);
+          this.ui.status.textContent = t("ugoiraPreview");
+          requestAnimationFrame(() => {
+            if (this.isCurrentRender(renderRevision) && this.ugoiraCanvas === canvas) {
+              canvas.classList.add("pfp-is-ready");
+            }
+          });
+          if (originalUpgradeEnabled && meta.originalSrc && meta.originalSrc !== meta.src) {
+            this.scheduleUgoiraOriginalUpgrade(meta, renderRevision, this.sticky ? 0 : ORIGINAL_DELAY_MS);
+          }
+        } catch (error) {
+          if (error?.name === "AbortError" || controller.signal.aborted) return;
+          if (this.isCurrentRender(renderRevision)) {
+            this.ui.root.classList.remove("pfp-is-loading-ugoira");
+            this.ui.status.textContent = t("ugoiraFailed");
+          }
+        } finally {
+          if (this.ugoiraAbortController === controller) {
+            this.ugoiraAbortController = null;
+            this.ui.root.classList.remove("pfp-is-loading-ugoira");
+          }
+        }
+      }
+
+      scheduleUgoiraOriginalUpgrade(meta, renderRevision, delay) {
+        this.clearUgoiraUpgradeTimer();
+        this.ugoiraUpgradeTimer = window.setTimeout(async () => {
+          this.ugoiraUpgradeTimer = 0;
+          if (!originalUpgradeEnabled || !this.isCurrentRender(renderRevision) || !this.ugoiraPlayer) return;
+          const controller = new AbortController();
+          this.ugoiraUpgradeAbortController = controller;
+          try {
+            const animation = await globalThis.P2Ugoira.loadUgoiraZip({
+              zipUrl: meta.originalSrc,
+              frames: meta.frames,
+              mimeType: meta.mimeType,
+              signal: controller.signal
+            });
+            if (!originalUpgradeEnabled || !this.isCurrentRender(renderRevision) ||
+                !this.ugoiraPlayer || controller.signal.aborted) {
+              animation.dispose();
+              return;
+            }
+            this.ugoiraPlayer.setAnimation(animation);
+            this.ugoiraQuality = "original";
+            this.ui.status.textContent = t("ugoiraOriginal");
+          } catch {
+            /* Keep standard Ugoira playback running on original upgrade failure. */
+          } finally {
+            if (this.ugoiraUpgradeAbortController === controller) this.ugoiraUpgradeAbortController = null;
+          }
+        }, delay);
+      }
+
+      clearUgoiraUpgradeTimer() {
+        if (this.ugoiraUpgradeTimer) {
+          clearTimeout(this.ugoiraUpgradeTimer);
+          this.ugoiraUpgradeTimer = 0;
+        }
+      }
+
+      clearUgoiraUpgrade() {
+        this.clearUgoiraUpgradeTimer();
+        this.ugoiraUpgradeAbortController?.abort();
+        this.ugoiraUpgradeAbortController = null;
+      }
+
+      toggleUgoiraPlayback() {
+        if (!this.ugoiraPlayer) return;
+        this.ugoiraPlayer.toggle();
+      }
+
+      updateUgoiraToggleUi(paused) {
+        if (!this.ui?.ugoiraToggle) return;
+        const label = paused ? t("playAnimation") : t("pauseAnimation");
+        this.ui.ugoiraToggle.classList.toggle("pfp-is-paused", paused);
+        this.ui.ugoiraToggle.title = label;
+        this.ui.ugoiraToggle.setAttribute("aria-label", label);
+        this.ui.ugoiraToggle.setAttribute("aria-pressed", String(paused));
+      }
+
+      stopUgoira() {
+        this.clearUgoiraUpgrade();
+        this.ugoiraAbortController?.abort();
+        this.ugoiraAbortController = null;
+        this.ugoiraPlayer?.dispose();
+        this.ugoiraPlayer = null;
+        this.ugoiraCanvas?.remove();
+        this.ugoiraCanvas = null;
+        this.ugoiraQuality = null;
+        this.ui?.root?.classList.remove("pfp-is-loading-ugoira");
+        if (this.ui?.ugoiraToggle) {
+          this.ui.ugoiraToggle.hidden = true;
+          this.ui.ugoiraToggle.classList.remove("pfp-is-paused");
+          this.ui.ugoiraToggle.setAttribute("aria-pressed", "false");
         }
       }
 
@@ -587,7 +842,7 @@
         const { width, height } = this.pageDimensions(page);
         const maxWidth = this.sticky
           ? Math.min(
-              MAX_PREVIEW_WIDTH_PX,
+              maxPreviewWidthPx,
               document.documentElement.clientWidth - VIEWPORT_MARGIN_PX * 2 - WINDOW_BORDER_PX
             )
           : this.getAvailableTransientWidth();
@@ -649,7 +904,7 @@
           document.documentElement.clientHeight - TOOLBAR_ESTIMATED_HEIGHT_PX -
           VIEWPORT_MARGIN_PX * 2 - WINDOW_BORDER_PX
         ) * ratio;
-        const maximum = Math.max(1, Math.min(MAX_STICKY_WIDTH_PX, maxByViewport, maxByHeight));
+        const maximum = Math.max(1, Math.min(Math.max(MAX_STICKY_WIDTH_PX, maxPreviewWidthPx), maxByViewport, maxByHeight));
         const minimum = Math.min(MIN_STICKY_WIDTH_PX, maximum);
         const constrainedWidth = Math.min(maximum, Math.max(minimum, width));
         return { width: constrainedWidth, height: constrainedWidth / ratio };
@@ -660,7 +915,7 @@
         const spaceRight = viewportWidth - this.previewAnchorX - POINTER_GAP_PX - VIEWPORT_MARGIN_PX;
         const spaceLeft = this.previewAnchorX - POINTER_GAP_PX - VIEWPORT_MARGIN_PX;
         return Math.min(
-          MAX_PREVIEW_WIDTH_PX,
+          maxPreviewWidthPx,
           Math.max(160, (spaceRight >= spaceLeft ? spaceRight : spaceLeft) - WINDOW_BORDER_PX),
           viewportWidth - VIEWPORT_MARGIN_PX * 2 - WINDOW_BORDER_PX
         );
@@ -1006,6 +1261,8 @@
         this.abortController?.abort();
         this.abortController = null;
         this.clearOriginalTimer();
+        this.stopUgoira();
+        this.cancelPrefetchLoads();
         this.cancelPendingImageLoads();
         this.resizeObserver?.disconnect();
         this.bookmarkObserver?.disconnect();
@@ -1043,6 +1300,14 @@
         this.nazurinCurrentRequestId = null;
         this.nazurinStats = null;
         this.nazurinStates = new Map();
+        this.submittedWorkKeys = new Set();
+        this.latestHistory = [];
+        this.trackedBatch = null;
+        this.activeProgress = null;
+        this.wasProgressActive = false;
+        this.suppressProgressSummary = false;
+        this.badgedAnchors = new Set();
+        this.badgeSyncFrame = 0;
         this.nazurinToast = null;
         this.nazurinToastTimer = 0;
         this.escapeHistory = null;
@@ -1053,6 +1318,9 @@
       applySettings(values) {
         hoverDelayMs = settings.normalizeHoverDelay(values[settings.STORAGE_KEY]);
         hoverResidueMs = settings.normalizeHoverResidue(values[settings.RESIDUE_STORAGE_KEY]);
+        if (settings.MAX_PREVIEW_WIDTH_STORAGE_KEY in values) {
+          maxPreviewWidthPx = settings.normalizeMaxPreviewWidth(values[settings.MAX_PREVIEW_WIDTH_STORAGE_KEY]);
+        }
         stickyShortcutCode = settings.normalizeShortcutCode(values[settings.STICKY_SHORTCUT_STORAGE_KEY], stickyShortcutCode);
         autoArrangeEnabled = settings.normalizeAutoArrange(values[settings.AUTO_ARRANGE_STORAGE_KEY]);
       }
@@ -1572,80 +1840,244 @@
 
       enqueueNazurin(previews) {
         if (!nazurinEnabled) return false;
-        const candidates = previews.filter((preview) => preview && !preview.closed);
-        let added = 0;
-        for (const preview of candidates) {
-          if (this.nazurinPendingIds.has(preview.workKey)) continue;
-          this.nazurinPendingIds.add(preview.workKey);
-          this.nazurinQueue.push({ workKey: preview.workKey, work: preview.work });
-          this.setNazurinStateForArtwork(preview.workKey, "queued");
-          added += 1;
+        const candidates = [];
+        const seenKeys = new Set();
+        for (const preview of previews) {
+          if (!preview || preview.closed || !preview.work?.url || seenKeys.has(preview.workKey)) continue;
+          seenKeys.add(preview.workKey);
+          const fallbackMeta = !preview.metadata?.workMeta && !preview.work?.title && !preview.work?.artist
+            ? adapter.extractMeta?.(preview.work, preview.sourceAnchor)
+            : null;
+          candidates.push({
+            workKey: preview.workKey,
+            url: preview.work.url,
+            title: preview.metadata?.workMeta?.title || preview.work?.title || fallbackMeta?.title || "",
+            artist: preview.metadata?.workMeta?.artist || preview.work?.artist || fallbackMeta?.artist || ""
+          });
         }
-        if (!added) {
-          if (candidates.length) this.showNazurinToast(t("alreadyQueued"), "neutral");
-          return false;
-        }
-        if (!this.nazurinProcessing) {
-          this.nazurinStats = { accepted: 0, failed: 0, skipped: 0 };
-          this.processNazurinQueue(++this.nazurinQueueRevision);
-        }
+        if (!candidates.length) return false;
+        void this.dispatchNazurinEnqueue(candidates);
         return true;
       }
 
-      async processNazurinQueue(revision) {
-        this.nazurinProcessing = true;
-        let needsGap = false;
-        let globalFailureMessage = "";
-        let lastFailureMessage = "";
-        while (revision === this.nazurinQueueRevision && this.nazurinQueue.length) {
-          if (needsGap && !await this.waitForNazurinGap(revision)) return;
-          const item = this.nazurinQueue.shift();
-          if (!item || revision !== this.nazurinQueueRevision) return;
-          const requestId = `naz-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
-          this.nazurinCurrentRequestId = requestId;
-          this.setNazurinStateForArtwork(item.workKey, "sending");
-          const response = await requestNazurinSubmit(item.work, requestId);
-          if (revision !== this.nazurinQueueRevision) return;
-          this.nazurinCurrentRequestId = null;
-          this.nazurinPendingIds.delete(item.workKey);
-          if (response?.ok && response.status === "accepted") {
-            this.nazurinStats.accepted += 1;
-            this.setNazurinStateForArtwork(item.workKey, "accepted");
-            if (nazurinAutoHide) {
-              for (const preview of this.allWindows()) {
-                if (preview.workKey === item.workKey) this.closeWindow(preview);
-              }
-            }
-          } else {
-            this.nazurinStats.failed += 1;
-            const message = this.nazurinFailureMessage(response);
-            lastFailureMessage = message;
+      async dispatchNazurinEnqueue(candidates) {
+        const revision = this.nazurinQueueRevision;
+        const response = await requestNazurinEnqueue(candidates);
+        if (this.pageActive === false || revision !== this.nazurinQueueRevision) return;
+        if (!response?.ok) {
+          const message = response?.status === "background-unavailable"
+            ? t("backgroundUnavailable")
+            : this.nazurinFailureMessage(response);
+          for (const item of candidates) {
             this.setNazurinStateForArtwork(item.workKey, "error", message);
-            if (NAZURIN_GLOBAL_FAILURES.has(response?.status)) {
-              const unsent = this.nazurinQueue.splice(0);
-              this.nazurinStats.skipped += unsent.length;
-              for (const queued of unsent) {
-                this.nazurinPendingIds.delete(queued.workKey);
-                this.setNazurinStateForArtwork(queued.workKey, "error", t("unsentOpenSettings"));
-              }
-              globalFailureMessage = `${message}${t("statusSeparator")}${t("openSettings")}`;
-              break;
+          }
+          this.showNazurinToast(message, "error");
+          return;
+        }
+        const entries = Array.isArray(response.entries) ? response.entries : [];
+        const duplicates = Array.isArray(response.duplicates) ? response.duplicates : [];
+        if (entries.length === 0) {
+          if (duplicates.length > 0) this.showNazurinToast(t("alreadyQueued"), "neutral");
+          return;
+        }
+        if (!this.trackedBatch) {
+          this.trackedBatch = { ids: new Set(), seenIds: new Set(), accepted: 0, failed: 0, skipped: 0, lastError: "", globalError: "" };
+        }
+        for (const entry of entries) {
+          this.trackedBatch.ids.add(entry.id);
+          this.setNazurinStateForArtwork(entry.workKey, "queued");
+        }
+        if (!this.activeProgress?.active && this.nazurinToast?.dataset?.tone !== "progress") {
+          this.showNazurinToast(t("nazurinQueued"), "neutral");
+        }
+        this.reconcileTrackedBatch(this.latestHistory);
+      }
+
+      syncNazurinProgress(progress) {
+        this.activeProgress = progress && typeof progress === "object" ? progress : null;
+        if (progress?.active && progress.remaining > 0) {
+          this.wasProgressActive = true;
+          this.suppressProgressSummary = false;
+          const total = Math.max(progress.total || 0, (progress.completed || 0) + progress.remaining);
+          const current = Math.min(total, (progress.completed || 0) + 1);
+          this.showNazurinToast(t("nazurinProgress", { current, total }), "progress", { persistent: true });
+          return;
+        }
+        if (this.wasProgressActive && progress && !progress.active && progress.total > 0) {
+          this.wasProgressActive = false;
+          if (this.suppressProgressSummary) {
+            this.suppressProgressSummary = false;
+            return;
+          }
+          if (!this.trackedBatch) {
+            const stats = { accepted: progress.accepted || 0, failed: progress.failed || 0, skipped: 0 };
+            if (stats.accepted + stats.failed > 0) {
+              const singleSuccess = stats.accepted === 1 && !stats.failed;
+              const singleFailure = !stats.accepted && stats.failed === 1 && progress.lastErrorStatus;
+              const lastError = singleFailure
+                ? this.nazurinFailureMessage({ status: progress.lastErrorStatus, message: progress.lastErrorMessage })
+                : "";
+              this.showNazurinToast(
+                singleSuccess ? t("submissionSuccess") :
+                  singleFailure ? lastError :
+                  t("queueSummary", stats),
+                stats.failed ? "error" : "success"
+              );
+              return;
             }
           }
-          needsGap = true;
+        } else if (!progress?.active) {
+          this.wasProgressActive = false;
         }
-        if (revision !== this.nazurinQueueRevision) return;
-        this.nazurinProcessing = false;
-        this.nazurinCurrentRequestId = null;
-        const stats = this.nazurinStats || { accepted: 0, failed: 0, skipped: 0 };
-        const singleSuccess = stats.accepted === 1 && !stats.failed && !stats.skipped;
-        const singleFailure = !stats.accepted && stats.failed === 1 && !stats.skipped && lastFailureMessage;
-        this.showNazurinToast(
-          singleSuccess ? t("submissionSuccess") :
-            singleFailure ? (globalFailureMessage || lastFailureMessage) :
-            t("queueSummary", stats) + (globalFailureMessage ? `${t("statusSeparator")}${globalFailureMessage}` : ""),
-          stats.failed || stats.skipped ? "error" : "success"
-        );
+        if (!progress?.active && this.nazurinToast?.dataset?.tone === "progress") {
+          this.removeNazurinToast();
+        }
+      }
+
+      syncNazurinHistory(history) {
+        this.latestHistory = Array.isArray(history) ? history : [];
+        const nextStates = new Map();
+        const nextSubmitted = new Set();
+        for (const entry of this.latestHistory) {
+          if (!entry || typeof entry.workKey !== "string") continue;
+          if (!nextStates.has(entry.workKey)) {
+            if (entry.status === "queued") {
+              nextStates.set(entry.workKey, { state: "queued", message: "" });
+            } else if (entry.status === "sending") {
+              nextStates.set(entry.workKey, { state: "sending", message: "" });
+            } else if (entry.status === "accepted") {
+              nextStates.set(entry.workKey, { state: "accepted", message: "" });
+            } else if (entry.status === "failed") {
+              nextStates.set(entry.workKey, {
+                state: "error",
+                message: this.nazurinFailureMessage({ status: entry.errorStatus, message: entry.errorMessage })
+              });
+            }
+          }
+          if (entry.status === "accepted") nextSubmitted.add(entry.workKey);
+        }
+        this.nazurinStates = nextStates;
+        this.submittedWorkKeys = nextSubmitted;
+        for (const preview of this.allWindows()) {
+          const saved = nextStates.get(preview.workKey);
+          preview.setNazurinState(saved?.state || "idle", saved?.message || "");
+        }
+        this.reconcileTrackedBatch(this.latestHistory);
+        this.scheduleSubmittedBadgesSync();
+      }
+
+      reconcileTrackedBatch(history) {
+        if (!this.trackedBatch || this.trackedBatch.ids.size === 0) return;
+        const byId = new Map((Array.isArray(history) ? history : []).map((entry) => [entry.id, entry]));
+        for (const id of [...this.trackedBatch.ids]) {
+          const entry = byId.get(id);
+          if (!entry) {
+            if (this.trackedBatch.seenIds?.has(id)) this.trackedBatch.ids.delete(id);
+            continue;
+          }
+          this.trackedBatch.seenIds?.add(id);
+          if (entry.status === "accepted") {
+            this.trackedBatch.ids.delete(id);
+            this.trackedBatch.accepted += 1;
+            if (nazurinAutoHide) {
+              for (const preview of this.allWindows()) {
+                if (preview.workKey === entry.workKey) this.closeWindow(preview);
+              }
+            }
+          } else if (entry.status === "failed") {
+            this.trackedBatch.ids.delete(id);
+            const message = this.nazurinFailureMessage({ status: entry.errorStatus, message: entry.errorMessage });
+            if (NAZURIN_GLOBAL_FAILURES.has(entry.errorStatus)) {
+              this.trackedBatch.globalError = `${message}${t("statusSeparator")}${t("openSettings")}`;
+              this.trackedBatch.failed += 1;
+            } else {
+              this.trackedBatch.failed += 1;
+              this.trackedBatch.lastError = message;
+            }
+          }
+        }
+        if (this.trackedBatch.ids.size === 0) {
+          const batch = this.trackedBatch;
+          this.trackedBatch = null;
+          const stats = { accepted: batch.accepted, failed: batch.failed, skipped: batch.skipped };
+          if (stats.accepted + stats.failed + stats.skipped > 0) {
+            this.suppressProgressSummary = true;
+            const singleSuccess = stats.accepted === 1 && !stats.failed && !stats.skipped;
+            const singleFailure = !stats.accepted && stats.failed === 1 && !stats.skipped && batch.lastError;
+            this.showNazurinToast(
+              singleSuccess ? t("submissionSuccess") :
+                singleFailure ? (batch.globalError || batch.lastError) :
+                t("queueSummary", stats) + (batch.globalError ? `${t("statusSeparator")}${batch.globalError}` : ""),
+              stats.failed || stats.skipped ? "error" : "success"
+            );
+          }
+        }
+      }
+
+      scheduleSubmittedBadgesSync() {
+        if (adapter.nazurin === false || !nazurinEnabled || !nazurinBadgeEnabled || this.submittedWorkKeys.size === 0) {
+          this.clearSubmittedBadges();
+          return;
+        }
+        if (this.badgeSyncFrame) return;
+        this.badgeSyncFrame = requestAnimationFrame(() => {
+          this.badgeSyncFrame = 0;
+          this.syncSubmittedBadges();
+        });
+      }
+
+      syncSubmittedBadges() {
+        if (this.pageActive === false || adapter.nazurin === false || !nazurinEnabled ||
+            !nazurinBadgeEnabled || this.submittedWorkKeys.size === 0) {
+          this.clearSubmittedBadges();
+          return;
+        }
+        const activeAnchors = new Set();
+        for (const anchor of document.querySelectorAll(adapter.anchorSelector)) {
+          if (anchor.closest(".pfp-root")) continue;
+          const work = adapter.workFromAnchor(anchor);
+          if (!work || !this.submittedWorkKeys.has(work.key)) continue;
+          const hasThumbnail = Array.from(anchor.querySelectorAll("img")).some((image) => {
+            const rect = image.getBoundingClientRect();
+            return rect.width >= MIN_ARTWORK_SIZE_PX && rect.height >= MIN_ARTWORK_SIZE_PX;
+          });
+          if (!hasThumbnail) continue;
+          activeAnchors.add(anchor);
+          if (!anchor.querySelector(":scope > .pfp-submitted-badge")) {
+            if (typeof getComputedStyle === "function" && getComputedStyle(anchor).position === "static") {
+              anchor.classList.add("pfp-has-submitted-badge");
+            }
+            const badge = createElement("span", "pfp-submitted-badge");
+            badge.setAttribute("aria-hidden", "true");
+            badge.title = t("submittedBadgeTitle");
+            anchor.append(badge);
+          }
+          this.badgedAnchors.add(anchor);
+        }
+        for (const anchor of [...this.badgedAnchors]) {
+          if (!activeAnchors.has(anchor)) {
+            anchor.querySelectorAll(":scope > .pfp-submitted-badge").forEach((node) => node.remove());
+            anchor.classList.remove("pfp-has-submitted-badge");
+            this.badgedAnchors.delete(anchor);
+          }
+        }
+      }
+
+      clearSubmittedBadges() {
+        if (this.badgeSyncFrame) {
+          cancelAnimationFrame(this.badgeSyncFrame);
+          this.badgeSyncFrame = 0;
+        }
+        for (const anchor of [...this.badgedAnchors]) {
+          anchor.querySelectorAll(":scope > .pfp-submitted-badge").forEach((node) => node.remove());
+          anchor.classList.remove("pfp-has-submitted-badge");
+        }
+        this.badgedAnchors.clear();
+      }
+
+      // Kept for unit contract compatibility; background queue handles serial pacing.
+      async processNazurinQueue() {
+        return;
       }
 
       waitForNazurinGap(revision) {
@@ -1665,14 +2097,9 @@
         this.nazurinDelayTimer = 0;
         this.nazurinDelayResolve?.(false);
         this.nazurinDelayResolve = null;
-        if (this.nazurinCurrentRequestId && adapter.cancelSubmissionMessage) {
-          cancelBackgroundRequest(adapter.cancelSubmissionMessage(this.nazurinCurrentRequestId));
-        }
+        this.trackedBatch = null;
         this.nazurinCurrentRequestId = null;
         this.nazurinQueue = [];
-        for (const workKey of this.nazurinPendingIds) {
-          this.setNazurinStateForArtwork(workKey, "idle");
-        }
         this.nazurinPendingIds.clear();
         this.nazurinProcessing = false;
         this.nazurinStats = null;
@@ -1695,18 +2122,31 @@
           "network-error": t("nazurinNetworkError"),
           "http-error": response?.message || t("nazurinHttpError"),
           "api-error": response?.message ? `Nazurin: ${response.message}` : t("apiError"),
-          "invalid-response": t("nazurinInvalidResponse")
+          "invalid-response": t("nazurinInvalidResponse"),
+          "interrupted": t("nazurinInterrupted"),
+          "unsupported-url": t("nazurinUnsupportedUrl")
         };
         return messages[response?.status] || t("nazurinSubmitFailed");
       }
 
       setNazurinEnabled(enabled) {
         nazurinEnabled = enabled === true && adapter.nazurin !== false;
-        if (!nazurinEnabled) this.cancelNazurinQueue();
+        if (!nazurinEnabled) {
+          this.cancelNazurinQueue();
+          this.clearSubmittedBadges();
+        } else {
+          this.scheduleSubmittedBadgesSync();
+        }
         for (const preview of this.allWindows()) preview.setNazurinState(preview.nazurinState, preview.nazurinMessage);
       }
 
-      showNazurinToast(message, tone = "neutral") {
+      showNazurinToast(message, tone = "neutral", { persistent = false } = {}) {
+        if (persistent && this.nazurinToast?.dataset?.tone === "progress" && this.nazurinToast.isConnected) {
+          if (this.nazurinToastTimer) clearTimeout(this.nazurinToastTimer);
+          this.nazurinToastTimer = 0;
+          this.nazurinToast.textContent = message;
+          return;
+        }
         this.removeNazurinToast();
         const toast = createElement("div", "pfp-nazurin-toast", message);
         toast.dataset.tone = tone;
@@ -1715,7 +2155,14 @@
         document.documentElement.append(toast);
         this.nazurinToast = toast;
         requestAnimationFrame(() => toast.classList.add("pfp-is-visible"));
-        this.nazurinToastTimer = window.setTimeout(() => this.removeNazurinToast(), 3600);
+        if (!persistent) {
+          this.nazurinToastTimer = window.setTimeout(() => {
+            this.removeNazurinToast();
+            if (this.activeProgress?.active && this.activeProgress.remaining > 0) {
+              this.syncNazurinProgress(this.activeProgress);
+            }
+          }, 3600);
+        }
       }
 
       removeNazurinToast() {
@@ -1758,7 +2205,16 @@
           if (event.repeat) return;
           if (this.escapeHistory || this.allWindows().length) {
             event.preventDefault();
-            if (!this.restoreEscapeHistory()) this.suspendForEscape();
+            if (!this.restoreEscapeHistory()) {
+              const top = this.topmostWindow();
+              if (top && !top.sticky) {
+                this.clearHoverTimer();
+                this.hoverCandidate = null;
+                this.closeWindow(top);
+              } else {
+                this.suspendForEscape();
+              }
+            }
           }
           return;
         }
@@ -1788,10 +2244,16 @@
         }
         const active = this.activeWindow;
         if (!active?.metadata) return;
-        if (event.key === "ArrowLeft") {
+        const noModifiers = !event.metaKey && !event.ctrlKey && !event.altKey && !event.shiftKey;
+        const isMultiPage = Array.isArray(active.metadata.pages) && active.metadata.pages.length > 1;
+        const isConfiguredShortcut =
+          (adapter.copyLink !== false && event.code === copyShortcutCode) ||
+          (adapter.canPin?.() !== false && event.code === stickyShortcutCode) ||
+          (adapter.nazurin !== false && nazurinEnabled && event.code === nazurinShortcutCode);
+        if (event.key === "ArrowLeft" || (isMultiPage && noModifiers && !isConfiguredShortcut && event.code === "KeyQ")) {
           event.preventDefault();
           active.showPage(active.pageIndex - 1);
-        } else if (event.key === "ArrowRight") {
+        } else if (event.key === "ArrowRight" || (isMultiPage && noModifiers && !isConfiguredShortcut && event.code === "KeyE")) {
           event.preventDefault();
           active.showPage(active.pageIndex + 1);
         }
@@ -1819,6 +2281,7 @@
       manager.pageActive = false;
       manager.setNazurinEnabled(false);
       manager.closeAll({ cancelNazurin: true });
+      manager.clearSubmittedBadges();
       manager.highlightCandidate(null);
       manager.discardEscapeHistory();
       globalThis.P2PreviewInstance = null;
@@ -1837,17 +2300,21 @@
           const stored = await storageArea.get({
             [settings.STORAGE_KEY]: settings.DEFAULT_HOVER_DELAY_MS,
             [settings.RESIDUE_STORAGE_KEY]: settings.DEFAULT_HOVER_RESIDUE_MS,
+            [settings.MAX_PREVIEW_WIDTH_STORAGE_KEY]: settings.DEFAULT_MAX_PREVIEW_WIDTH_PX,
             [settings.OCCLUDED_SWITCH_STORAGE_KEY]: settings.DEFAULT_OCCLUDED_SWITCH_ENABLED,
             [settings.ORIGINAL_UPGRADE_STORAGE_KEY]: settings.DEFAULT_ORIGINAL_UPGRADE_ENABLED,
             [settings.AUTO_ARRANGE_STORAGE_KEY]: settings.DEFAULT_AUTO_ARRANGE_ENABLED,
             [settings.STICKY_SHORTCUT_STORAGE_KEY]: settings.DEFAULT_STICKY_SHORTCUT_CODE,
             [settings.NAZURIN_AUTO_HIDE_STORAGE_KEY]: settings.DEFAULT_NAZURIN_AUTO_HIDE,
+            [settings.NAZURIN_BADGE_STORAGE_KEY]: settings.DEFAULT_NAZURIN_BADGE,
             [settings.COPY_SHORTCUT_STORAGE_KEY]: settings.DEFAULT_COPY_SHORTCUT_CODE,
             [settings.NAZURIN_SHORTCUT_STORAGE_KEY]: settings.DEFAULT_NAZURIN_SHORTCUT_CODE
           });
           nazurinAutoHide = stored[settings.NAZURIN_AUTO_HIDE_STORAGE_KEY] === true;
+          nazurinBadgeEnabled = settings.normalizeNazurinBadge(stored[settings.NAZURIN_BADGE_STORAGE_KEY]);
           hoverDelayMs = settings.normalizeHoverDelay(stored[settings.STORAGE_KEY]);
           hoverResidueMs = settings.normalizeHoverResidue(stored[settings.RESIDUE_STORAGE_KEY]);
+          maxPreviewWidthPx = settings.normalizeMaxPreviewWidth(stored[settings.MAX_PREVIEW_WIDTH_STORAGE_KEY]);
           occludedSwitchEnabled = settings.normalizeOccludedSwitch(stored[settings.OCCLUDED_SWITCH_STORAGE_KEY]);
           originalUpgradeEnabled = settings.normalizeOriginalUpgrade(stored[settings.ORIGINAL_UPGRADE_STORAGE_KEY]);
           autoArrangeEnabled = settings.normalizeAutoArrange(stored[settings.AUTO_ARRANGE_STORAGE_KEY]);
@@ -1863,6 +2330,7 @@
         } catch {
           hoverDelayMs = settings.DEFAULT_HOVER_DELAY_MS;
           hoverResidueMs = settings.DEFAULT_HOVER_RESIDUE_MS;
+          maxPreviewWidthPx = settings.DEFAULT_MAX_PREVIEW_WIDTH_PX;
           occludedSwitchEnabled = settings.DEFAULT_OCCLUDED_SWITCH_ENABLED;
           originalUpgradeEnabled = settings.DEFAULT_ORIGINAL_UPGRADE_ENABLED;
           autoArrangeEnabled = settings.DEFAULT_AUTO_ARRANGE_ENABLED;
@@ -1879,6 +2347,14 @@
         }
         if (changes[settings.RESIDUE_STORAGE_KEY]) {
           hoverResidueMs = settings.normalizeHoverResidue(changes[settings.RESIDUE_STORAGE_KEY].newValue);
+        }
+        if (changes[settings.MAX_PREVIEW_WIDTH_STORAGE_KEY]) {
+          maxPreviewWidthPx = settings.normalizeMaxPreviewWidth(changes[settings.MAX_PREVIEW_WIDTH_STORAGE_KEY].newValue);
+          for (const preview of manager.allWindows()) {
+            const page = preview.metadata?.pages[preview.pageIndex];
+            if (page && !preview.userResized) preview.applyPageSize(page, { animate: true });
+            else preview.reposition();
+          }
         }
         if (changes[settings.OCCLUDED_SWITCH_STORAGE_KEY]) {
           occludedSwitchEnabled = settings.normalizeOccludedSwitch(
@@ -1911,6 +2387,10 @@
         if (changes[settings.NAZURIN_AUTO_HIDE_STORAGE_KEY]) {
           nazurinAutoHide = changes[settings.NAZURIN_AUTO_HIDE_STORAGE_KEY].newValue === true;
         }
+        if (changes[settings.NAZURIN_BADGE_STORAGE_KEY]) {
+          nazurinBadgeEnabled = settings.normalizeNazurinBadge(changes[settings.NAZURIN_BADGE_STORAGE_KEY].newValue);
+          manager.scheduleSubmittedBadgesSync();
+        }
         if (changes[settings.COPY_SHORTCUT_STORAGE_KEY]) {
           copyShortcutCode = settings.normalizeShortcutCode(
             changes[settings.COPY_SHORTCUT_STORAGE_KEY].newValue, settings.DEFAULT_COPY_SHORTCUT_CODE
@@ -1922,9 +2402,26 @@
           );
         }
       });
-      storageListener((_changes, areaName) => {
-        if (areaName === "local") void refreshNazurinState();
+      storageListener((changes, areaName) => {
+        if (areaName !== "local") return;
+        if (changes[settings.NAZURIN_HISTORY_STORAGE_KEY] && adapter.nazurin !== false) {
+          manager.syncNazurinHistory(changes[settings.NAZURIN_HISTORY_STORAGE_KEY].newValue);
+        }
+        if (changes[settings.NAZURIN_PROGRESS_STORAGE_KEY] && adapter.nazurin !== false) {
+          manager.syncNazurinProgress(changes[settings.NAZURIN_PROGRESS_STORAGE_KEY].newValue);
+        }
+        void refreshNazurinState();
       });
+      if (adapter.nazurin !== false && globalThis.chrome?.storage?.local) {
+        try {
+          const localStored = await globalThis.chrome.storage.local.get([
+            settings.NAZURIN_HISTORY_STORAGE_KEY,
+            settings.NAZURIN_PROGRESS_STORAGE_KEY
+          ]);
+          manager.syncNazurinHistory(localStored[settings.NAZURIN_HISTORY_STORAGE_KEY]);
+          manager.syncNazurinProgress(localStored[settings.NAZURIN_PROGRESS_STORAGE_KEY]);
+        } catch { /* Ignore storage unavailability during initialization. */ }
+      }
       await refreshNazurinState();
     }
 
@@ -1948,7 +2445,7 @@
       try {
         const destination = new URL(anchor.href, window.location.href);
         if (destination.protocol === "http:" || destination.protocol === "https:") {
-          manager.closeAll({ cancelNazurin: true });
+          manager.closeAll();
         }
       } catch { /* Ignore malformed or script-only links. */ }
     }, true);
@@ -1957,29 +2454,29 @@
     listen(window, "pagehide", () => {
       manager.pageActive = false;
       statusRevision += 1;
-      manager.closeAll({ cancelNazurin: true });
+      manager.closeAll();
     });
     listen(window, "pageshow", () => { manager.pageActive = true; void refreshNazurinState(); });
     listen(window, "focus", () => { void refreshNazurinState(); });
-    listen(window, "beforeunload", () => manager.closeAll({ cancelNazurin: true }));
-    listen(window, "popstate", () => manager.closeAll({ cancelNazurin: true }));
-    listen(window, "hashchange", () => manager.closeAll({ cancelNazurin: true }));
-    if (adapter.bookmark) {
-    let bookmarkMutationQueued = false;
-    const bookmarkObserver = new MutationObserver((mutations) => {
-      if (bookmarkMutationQueued || !mutations.some((mutation) => !mutation.target.closest?.(".pfp-root"))) return;
-      bookmarkMutationQueued = true;
-      requestAnimationFrame(() => {
-        bookmarkMutationQueued = false;
-        manager.scheduleBookmarkSync();
+    listen(window, "beforeunload", () => manager.closeAll());
+    listen(window, "popstate", () => manager.closeAll());
+    listen(window, "hashchange", () => manager.closeAll());
+    if (adapter.bookmark || adapter.nazurin !== false) {
+      let pageMutationQueued = false;
+      const pageObserver = new MutationObserver((mutations) => {
+        if (pageMutationQueued || !mutations.some((mutation) => !mutation.target.closest?.(".pfp-root"))) return;
+        pageMutationQueued = true;
+        requestAnimationFrame(() => {
+          pageMutationQueued = false;
+          if (adapter.bookmark) manager.scheduleBookmarkSync();
+          if (adapter.nazurin !== false) manager.scheduleSubmittedBadgesSync();
+        });
       });
-    });
-    session?.onStop(() => bookmarkObserver.disconnect());
-    bookmarkObserver.observe(document.documentElement, {
-      subtree: true,
-      childList: true
-    });
-
+      session?.onStop(() => pageObserver.disconnect());
+      pageObserver.observe(document.documentElement, {
+        subtree: true,
+        childList: true
+      });
     }
 
     initializeSettings();

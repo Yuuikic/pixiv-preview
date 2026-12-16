@@ -46,6 +46,15 @@
     return workFromUrl(sites.currentWorkUrl(location.href));
   }
 
+  function cleanMetaText(value) {
+    return typeof value === "string" ? value.replace(/\s+/g, " ").trim() : "";
+  }
+
+  function normalizeTagList(value, limit) {
+    if (typeof value !== "string") return "";
+    return value.split(/\s+/).filter(Boolean).slice(0, limit).map((item) => item.replaceAll("_", " ")).join(", ");
+  }
+
   function normalizePost(work, payload) {
     let post = family === "danbooru" ? payload :
       Array.isArray(payload) && payload.find((item) => String(item?.id) === work.id);
@@ -64,9 +73,15 @@
     const original = /^(?:jpe?g|png|gif|webp|avif)$/i.test(post.file_ext || "")
       ? safeImageUrl(post.file_url) : null;
     const dimension = (value) => Number.isFinite(Number(value)) && Number(value) > 0 ? Number(value) : null;
+    const artist = family === "danbooru"
+      ? normalizeTagList(post.tag_string_artist, 3)
+      : cleanMetaText(post.author);
+    const title = family === "danbooru" ? normalizeTagList(post.tag_string_character, 2) : "";
     return {
       pages: [{ regular: display.url, original,
-        width: dimension(display.width), height: dimension(display.height) }],
+        width: dimension(display.width), height: dimension(display.height),
+        originalWidth: dimension(post.width), originalHeight: dimension(post.height) }],
+      workMeta: { title, artist },
       degraded: false
     };
   }
@@ -101,8 +116,12 @@
       const regular = safeImageUrl(image?.getAttribute("src"));
       const original = safeImageUrl(page.querySelector("#large a.preview")?.getAttribute("href"));
       if (!regular) throw new Error("Artwork metadata has no supported image URL");
+      const title = cleanMetaText(page.querySelector("h1")?.textContent) ||
+        cleanMetaText(page.querySelector("title")?.textContent).replace(/\s*-\s*Zerochan.*$/i, "");
       return { pages: [{ regular, original, width: Number(image.getAttribute("width")) || null,
-        height: Number(image.getAttribute("height")) || null }], degraded: false };
+        height: Number(image.getAttribute("height")) || null }],
+      workMeta: { title, artist: "" },
+      degraded: false };
     } catch (error) {
       // AbortError from a timeout is not a user-closed preview. Surface it as
       // a load failure so the core can stop the spinner and show a fallback.
@@ -119,6 +138,15 @@
     anchorSelector,
     minImageSize: 1,
     workFromAnchor,
+    extractMeta(_work, anchor) {
+      if (anchor) {
+        const title = cleanMetaText(anchor.querySelector?.("img")?.getAttribute?.("alt") || anchor.getAttribute?.("title"));
+        return { title, artist: "" };
+      }
+      const title = cleanMetaText(document.querySelector?.("h1")?.textContent) ||
+        cleanMetaText(document.title).replace(/\s*[-–|]\s*(?:Danbooru|yande\.re|Konachan|Zerochan).*$/i, "");
+      return { title, artist: "" };
+    },
     safeImageUrl,
     load,
     highlightCandidates: true,
@@ -135,10 +163,10 @@
       if (preview) return preview;
       const candidate = globalThis.P2PreviewCore.imageAnchorCandidate(
         pointed, manager.pointerX, manager.pointerY, { anchorSelector, workFromAnchor, minImageSize: 1 });
-      if (candidate) return candidate;
+      if (candidate) return { ...candidate, sourceAnchor: candidate.anchor };
       const anchor = pointed?.closest?.("a[href]");
       const work = anchor && workFromUrl(anchor.href);
-      return work ? { work, workKey: work.key } : null;
+      return work ? { work, workKey: work.key, sourceAnchor: anchor } : null;
     }
   });
 })();

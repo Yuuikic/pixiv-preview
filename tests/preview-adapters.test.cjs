@@ -52,9 +52,62 @@ test("Pixiv adapter preserves canonical IDs, multipage metadata and its bookmark
   const metadata = await h.adapter.load(work, new AbortController().signal);
   assert.equal(metadata.pages.length, 2);
   assert.equal(metadata.pages[0].original, "https://i.pximg.net/one.png");
+  assert.equal(Boolean(metadata.pages[0].isUgoira), false);
   assert.equal(h.calls[0].type, "pfp-get-pages");
   assert.equal(h.calls[0].illustId, "42");
   assert.equal(h.adapter.submissionMessage(work, "r").illustId, "42");
+});
+
+test("Pixiv adapter detects Ugoira works and validates/caches ugoira metadata", async () => {
+  const responses = new Map([
+    ["pfp-get-pages", { error: false, body: [
+      { urls: { regular: "https://i.pximg.net/42_ugoira0.jpg", original: "https://i.pximg.net/42_ugoira0.jpg" }, width: 600, height: 800 }
+    ] }],
+    ["pfp-get-ugoira-meta", { error: false, body: {
+      src: "https://i.pximg.net/42_ugoira600x600.zip",
+      originalSrc: "https://i.pximg.net/42_ugoira1920x1080.zip",
+      mime_type: "image/jpeg",
+      frames: [{ file: "000000.jpg", delay: 80 }]
+    } }]
+  ]);
+  const h = harness({ pixiv: true, url: "https://www.pixiv.net/" });
+  const calls = [];
+  // Override chrome.runtime.sendMessage inside harness context by running a fresh adapter via custom payload check.
+  const work = h.adapter.workFromAnchor(h.anchor("/artworks/42"));
+  const metaHarness = (() => {
+    let adapter;
+    const msgCalls = [];
+    const context = vm.createContext({
+      URL, AbortController, DOMException,
+      location: new URL("https://www.pixiv.net/"), window: { location: new URL("https://www.pixiv.net/") },
+      Element: class {}, HTMLAnchorElement: class { constructor(href) { this.href = new URL(href, "https://www.pixiv.net/").href; } },
+      document: { elementFromPoint: () => null },
+      chrome: { runtime: { sendMessage(message, callback) {
+        msgCalls.push(message);
+        callback({ ok: true, payload: responses.get(message.type) });
+      } } },
+      P2PreviewCore: { start(value) { adapter = value; }, cancelRequest() {} }
+    });
+    vm.runInContext(read("content.js"), context);
+    return { adapter, msgCalls };
+  })();
+
+  const artwork = await metaHarness.adapter.load(work, new AbortController().signal);
+  assert.equal(artwork.pages[0].isUgoira, true);
+  const ugoiraMeta = await metaHarness.adapter.loadUgoira(work, artwork.pages[0], new AbortController().signal);
+  assert.equal(ugoiraMeta.src, "https://i.pximg.net/42_ugoira600x600.zip");
+  assert.equal(ugoiraMeta.originalSrc, "https://i.pximg.net/42_ugoira1920x1080.zip");
+  assert.deepEqual(JSON.parse(JSON.stringify(ugoiraMeta.frames)), [{ file: "000000.jpg", delay: 80 }]);
+  // Cached on page object: second call makes no additional runtime message.
+  await metaHarness.adapter.loadUgoira(work, artwork.pages[0], new AbortController().signal);
+  assert.equal(metaHarness.msgCalls.filter((m) => m.type === "pfp-get-ugoira-meta").length, 1);
+
+  // Rejects unsafe ugoira hosts or path traversal frames.
+  responses.set("pfp-get-ugoira-meta", { error: false, body: {
+    src: "https://evil.example/ugoira.zip",
+    frames: [{ file: "../000000.jpg", delay: 80 }]
+  } });
+  await assert.rejects(metaHarness.adapter.loadUgoira(work, {}, new AbortController().signal));
 });
 
 test("Moebooru reuses one adapter across all supported origins without inventing bookmark controls", async () => {
@@ -64,6 +117,8 @@ test("Moebooru reuses one adapter across all supported origins without inventing
     const metadata = await h.adapter.load(work, new AbortController().signal);
     assert.equal(h.adapter.bookmark, undefined);
     assert.equal(metadata.pages[0].width, 1500);
+    assert.equal(metadata.pages[0].originalWidth, 4500);
+    assert.equal(metadata.pages[0].originalHeight, 3000);
     assert.equal(metadata.pages[0].original.endsWith("original.png"), true);
     assert.equal(new URL(h.calls[0].endpoint).hostname, host);
     assert.equal(new URL(h.calls[0].endpoint).searchParams.get("tags"), "id:42");
@@ -222,4 +277,77 @@ test("Zerochan reads only canonical detail image fields and rejects mismatches, 
     const h = harness({ url: "https://www.zerochan.net/", fetchImpl: async () => response });
     await assert.rejects(h.adapter.load(h.adapter.workFromAnchor(h.anchor("/42")), new AbortController().signal));
   }
+});
+
+test("adapters extract title and artist metadata from cached payloads and card DOM without extra requests", async () => {
+  const danbooru = harness({
+    url: "https://danbooru.donmai.us/posts",
+    payload: {
+      id: 42,
+      file_ext: "png",
+      large_file_url: "https://cdn.donmai.us/sample/a.jpg",
+      file_url: "https://cdn.donmai.us/original/a.png",
+      image_width: 1000,
+      image_height: 1500,
+      tag_string_artist: "mika_pikazo",
+      tag_string_character: "hakos_baelz"
+    }
+  });
+  const danMeta = await danbooru.adapter.load(danbooru.adapter.workFromAnchor(danbooru.anchor("/posts/42")), new AbortController().signal);
+  assert.deepEqual(JSON.parse(JSON.stringify(danMeta.workMeta)), { title: "hakos baelz", artist: "mika pikazo" });
+
+  const yande = harness({
+    url: "https://yande.re/post",
+    payload: [{ ...post(42), author: "artist_name" }]
+  });
+  const yandeMeta = await yande.adapter.load(yande.adapter.workFromAnchor(yande.anchor("/post/show/42")), new AbortController().signal);
+  assert.deepEqual(JSON.parse(JSON.stringify(yandeMeta.workMeta)), { title: "", artist: "artist_name" });
+
+  const pixiv = harness({ pixiv: true, url: "https://www.pixiv.net/" });
+  const cardAnchor = pixiv.anchor("/artworks/42");
+  const userLink = { textContent: "  Pixiv Artist  " };
+  cardAnchor.querySelector = (selector) => selector === "img" ? { alt: "  Illustration Title  " } : null;
+  cardAnchor.parentElement = {
+    querySelectorAll(selector) {
+      if (selector.includes("/artworks/")) return [cardAnchor];
+      if (selector.includes("/users/")) return [userLink];
+      return [];
+    }
+  };
+  assert.deepEqual(
+    JSON.parse(JSON.stringify(pixiv.adapter.extractMeta({ id: "42" }, cardAnchor))),
+    { title: "Illustration Title", artist: "Pixiv Artist" }
+  );
+
+  const altOnlyAnchor = pixiv.anchor("/artworks/43");
+  altOnlyAnchor.querySelector = (selector) => selector === "img"
+    ? { alt: "#女の子 花火、綺麗だね - イコモチ的插画" }
+    : null;
+  assert.deepEqual(
+    JSON.parse(JSON.stringify(pixiv.adapter.extractMeta({ id: "43" }, altOnlyAnchor))),
+    { title: "花火、綺麗だね", artist: "イコモチ" }
+  );
+
+  const cardTextAnchor = pixiv.anchor("/artworks/44");
+  const cleanTitleLink = Object.assign(pixiv.anchor("/artworks/44"), {
+    textContent: "Clean Work Title",
+    querySelector: () => null
+  });
+  const noisyCardImgAnchor = Object.assign(pixiv.anchor("/artworks/44"), {
+    querySelector: (selector) => selector === "img"
+      ? { alt: "#tag Clean Work Title - Card Artist's illustrations" }
+      : null
+  });
+  noisyCardImgAnchor.parentElement = {
+    querySelectorAll(selector) {
+      if (selector.includes("/artworks/")) return [noisyCardImgAnchor, cleanTitleLink];
+      if (selector.includes("/users/")) return [{ textContent: "Card Artist" }];
+      return [];
+    }
+  };
+  assert.deepEqual(
+    JSON.parse(JSON.stringify(pixiv.adapter.extractMeta({ id: "44" }, noisyCardImgAnchor))),
+    { title: "Clean Work Title", artist: "Card Artist" }
+  );
+  assert.ok(cardTextAnchor);
 });

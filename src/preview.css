@@ -3,6 +3,38 @@ img.pfp-source-target {
   outline-offset: -3px !important;
 }
 
+.pfp-has-submitted-badge {
+  position: relative !important;
+}
+
+.pfp-submitted-badge {
+  position: absolute;
+  left: 6px;
+  bottom: 6px;
+  z-index: 3;
+  display: inline-flex;
+  width: 18px;
+  height: 18px;
+  align-items: center;
+  justify-content: center;
+  pointer-events: none;
+  background: #18a96b;
+  border: 1.5px solid rgba(16, 16, 18, 0.85);
+  border-radius: 50%;
+  box-shadow: 0 2px 6px rgba(0, 0, 0, 0.34);
+  box-sizing: border-box;
+}
+
+.pfp-submitted-badge::before {
+  content: "";
+  box-sizing: border-box;
+  width: 5px;
+  height: 9px;
+  border: solid #fff;
+  border-width: 0 2px 2px 0;
+  transform: translateY(-1px) rotate(45deg);
+}
+
 .pfp-root [hidden] {
   display: none !important;
 }
@@ -192,6 +224,15 @@ img.pfp-source-target {
   opacity: 1;
 }
 
+.pfp-root .pfp-ugoira-canvas {
+  opacity: 0;
+  transition: opacity 170ms ease;
+}
+
+.pfp-root .pfp-ugoira-canvas.pfp-is-ready {
+  opacity: 1;
+}
+
 .pfp-root .pfp-loading {
   position: absolute;
   inset: 0;
@@ -232,6 +273,12 @@ img.pfp-source-target {
 
 .pfp-root.pfp-is-loading .pfp-loading {
   display: flex;
+}
+
+.pfp-root.pfp-is-loading-ugoira .pfp-loading {
+  display: flex;
+  background: transparent;
+  pointer-events: none;
 }
 
 .pfp-root .pfp-error {
@@ -277,13 +324,63 @@ img.pfp-source-target {
   cursor: grabbing;
 }
 
-.pfp-root .pfp-status {
+.pfp-root .pfp-meta {
+  display: inline-flex;
   min-width: 0;
   flex: 1 1 auto;
+  align-items: center;
+  gap: 6px;
+  overflow: hidden;
+}
+
+.pfp-root .pfp-status {
+  min-width: 0;
+  flex: 0 1 auto;
   overflow: hidden;
   color: var(--pfp-muted-text);
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+.pfp-root .pfp-resolution {
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  padding: 1px 6px;
+  color: var(--pfp-muted-text);
+  font-size: 11px;
+  line-height: 1.35;
+  font-variant-numeric: tabular-nums;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  background: var(--pfp-hint);
+  border-radius: 5px;
+}
+
+.pfp-root .pfp-ugoira-toggle {
+  flex: 0 0 auto;
+  min-width: 28px;
+  padding: 0 5px;
+}
+
+.pfp-root .pfp-ugoira-pause-icon,
+.pfp-root .pfp-ugoira-play-icon {
+  width: 16px;
+  height: 16px;
+  fill: currentColor;
+  pointer-events: none;
+}
+
+.pfp-root .pfp-ugoira-play-icon {
+  display: none;
+}
+
+.pfp-root .pfp-ugoira-toggle.pfp-is-paused .pfp-ugoira-pause-icon {
+  display: none;
+}
+
+.pfp-root .pfp-ugoira-toggle.pfp-is-paused .pfp-ugoira-play-icon {
+  display: block;
 }
 
 .pfp-root .pfp-pages {
@@ -647,6 +744,22 @@ img.pfp-source-target {
   border-color: rgba(220, 63, 85, 0.6);
 }
 
+.pfp-nazurin-toast[data-tone="progress"] {
+  border-color: rgba(0, 166, 255, 0.55);
+}
+
+.pfp-nazurin-toast[data-tone="progress"]::before {
+  content: "";
+  flex: 0 0 16px;
+  width: 16px;
+  height: 16px;
+  box-sizing: border-box;
+  border: 2px solid rgba(0, 166, 255, 0.28);
+  border-top-color: #00a6ff;
+  border-radius: 50%;
+  animation: pfp-spin 650ms linear infinite;
+}
+
 @media (prefers-color-scheme: light) {
   .pfp-root {
     --pfp-text: #25272c;
@@ -685,7 +798,8 @@ img.pfp-source-target {
   .pfp-root .pfp-stage,
   .pfp-root .pfp-image-base,
   .pfp-root .pfp-image-placeholder,
-  .pfp-root .pfp-image-upgrade {
+  .pfp-root .pfp-image-upgrade,
+  .pfp-root .pfp-ugoira-canvas {
     transition: none;
   }
 
@@ -693,7 +807,8 @@ img.pfp-source-target {
     transition: none;
   }
 
-  .pfp-root .pfp-loading-spinner {
+  .pfp-root .pfp-loading-spinner,
+  .pfp-nazurin-toast[data-tone="progress"]::before {
     animation-duration: 1.2s;
   }
 }
